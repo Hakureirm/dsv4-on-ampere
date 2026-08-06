@@ -1,0 +1,2102 @@
+diff --git a/docs/docs/references/environment_variables.mdx b/docs/docs/references/environment_variables.mdx
+index 6fe524634020..e4046847cd8c 100644
+--- a/docs/docs/references/environment_variables.mdx
++++ b/docs/docs/references/environment_variables.mdx
+@@ -710,6 +710,11 @@ SGLang supports various environment variables that can be used to configure its
+       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Whether DeepSeek V4 experts use FP4. Set to <code>false</code> when using an FP4-to-FP8 converted DeepSeek V4 checkpoint.</td>
+       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>true</code></td>
+     </tr>
++    <tr>
++      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DSV4_INDEXER_FOLD_APPROX</code></td>
++      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Opt-in <b>lossy</b> approximation of the DeepSeek V4 indexer scoring for prefill-sized calls: folds the head dimension out before the GEMM, skipping the per-head ReLU. Swaps a measured share of the top-k selection (grid mean top-512 overlap 0.748 across layers and context lengths) for a 4&ndash;21% prefill speedup over the exact fused kernel. The docstring at <code>fold_paged_mqa_logits_approx</code> carries the full measured cost grid. Exact scoring stays the default.</td>
++      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
++    </tr>
+     <tr>
+       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DSV4_REASONING_EFFORT</code></td>
+       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Default <code>reasoning_effort</code> for the DeepSeek V4 chat encoder when a request does not set it (accepts <code>max</code>, <code>high</code>; empty means unset).</td>
+diff --git a/python/sglang/kernels/ops/attention/dsv4/dequant_k_cache.py b/python/sglang/kernels/ops/attention/dsv4/dequant_k_cache.py
+index 01ad58aadc08..87feaa6a4bb0 100644
+--- a/python/sglang/kernels/ops/attention/dsv4/dequant_k_cache.py
++++ b/python/sglang/kernels/ops/attention/dsv4/dequant_k_cache.py
+@@ -8,6 +8,31 @@
+ 
+ fp8_dtype = torch.float8_e4m3fnuz if is_fp8_fnuz() else torch.float8_e4m3fn
+ 
++
++# Triton on SM80 accepts only ('fp8e4b15', 'fp8e5') as fp8 element types, so a
++# kernel whose signature carries an fp8e4nv pointer fails to compile there.
++# E4M3 is 8 bits wide, which makes its 256 values enumerable: load the bytes as
++# uint8 and index a table built once per device. The decode is exact.
++#
++# The sparse decode kernel solves the same problem with bit arithmetic instead,
++# because there the table gather was 65% of its runtime. This path is not
++# gather-bound, and a table is the simpler exact decode.
++_E4M3_LUT_CACHE = {}
++
++
++def _e4m3_lut(device):
++    t = _E4M3_LUT_CACHE.get(device)
++    if t is None:
++        t = (
++            torch.arange(256, dtype=torch.uint8)
++            .view(fp8_dtype)
++            .to(torch.float32)
++            .to(device)
++        )
++        _E4M3_LUT_CACHE[device] = t
++    return t
++
++
+ # v4 KV cache layout (see dsv4.index_buf_accessor._set_k_and_s_triton_kernel):
+ #   per-token: 448 fp8 nope + 64 bf16 rope (= 576 contiguous bytes) +
+ #              7 ue8m0 scales padded to 8 bytes.
+@@ -67,7 +92,7 @@ def dequantize_k_cache_paged(
+ 
+     _dequantize_k_cache_paged_kernel[(num_tokens,)](
+         out,
+-        buf_fp8,
++        _e4m3_lut(quant_k_cache.device),
+         buf_bf16,
+         buf_uint8,
+         page_table_1_flattened,
+@@ -88,7 +113,8 @@ def dequantize_k_cache_paged(
+ @triton.jit
+ def _dequantize_k_cache_paged_kernel(
+     output_ptr,
+-    buf_fp8_ptr,
++    e4m3_lut_ptr,  # was buf_fp8_ptr; an fp8 pointer in the signature will not
++    # compile on SM80
+     buf_bf16_ptr,
+     buf_uint8_ptr,
+     page_table_ptr,
+@@ -119,7 +145,8 @@ def _dequantize_k_cache_paged_kernel(
+     nope_offs = tl.arange(0, TILE_SIZE)
+     for tile_id in tl.static_range(NUM_SCALE_TILES):
+         fp8_off = token_data_base + tile_id * TILE_SIZE + nope_offs
+-        fp8_vals = tl.load(buf_fp8_ptr + fp8_off).to(tl.float32)
++        fp8_bytes = tl.load(buf_uint8_ptr + fp8_off).to(tl.int32)
++        fp8_vals = tl.load(e4m3_lut_ptr + fp8_bytes)
+ 
+         scale_u8 = tl.load(buf_uint8_ptr + token_scale_base + tile_id).to(tl.int32)
+         scale_pow2 = tl.exp2((scale_u8 - 127).to(tl.float32))
+diff --git a/python/sglang/kernels/ops/attention/dsv4/fused_paged_indexer.py b/python/sglang/kernels/ops/attention/dsv4/fused_paged_indexer.py
+new file mode 100644
+index 000000000000..d4e8357fd883
+--- /dev/null
++++ b/python/sglang/kernels/ops/attention/dsv4/fused_paged_indexer.py
+@@ -0,0 +1,187 @@
++"""Fused paged FP8 indexer scoring for the DSV4 C4 indexer (portable Triton).
++
++Drop-in for ``fp8_paged_mqa_logits_torch_sm120`` — same signature, same
++semantics, one difference: gather, FP8 decode, per-head dot, ReLU, weighting,
++head reduction and the per-token scale all happen in registers. The
++``[B, S, num_heads]`` intermediate the torch path materialises (and reads
++back twice) never exists, and the KV is never expanded to a bf16 tensor.
++
++The mechanics are lifted from the sparse-decode kernel in
++``flash_mla_sm120_triton.py`` rather than reinvented:
++
++- KV bytes are read as int32 (4 bytes per load) and q is split into the four
++  matching byte lanes, with one dot per lane summed into the accumulator. A
++  dot product does not care about the order of the contracted dimension, so
++  applying the same permutation to both sides is exactly equivalent.
++- E4M3 is decoded with bit arithmetic (``_e4m3_to_f32`` is copied verbatim;
++  keep the two in sync). The two NaN encodings (0x7F/0xFF) decode to +-480
++  rather than NaN — the same trade-off the sparse-decode kernel makes.
++- The int64 page base is added to the pointer first to get a per-token
++  pointer vector, then the int32 inner offsets broadcast against it.
++
++Cache layout (from ``indexer.py``'s torch path): each 8448-byte page is
++segmented page-level, not per-token — [8192 B: 64 tokens x 128 FP8 values]
++followed by [256 B: 64 fp32 scales]. As int32 words: 2112 words per page,
++value words of token (p, t) start at ``p * 2112 + t * 32``, its scale word is
++``p * 2112 + 2048 + t`` (bitcast to fp32).
++"""
++
++import torch
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def _e4m3_to_f32(b):
++    # Copied verbatim from flash_mla_sm120_triton.py; keep the two in sync.
++    e = (b >> 3) & 0xF
++    m = b & 0x7
++    mag = (((e + 120) << 23) | (m << 20)).to(tl.float32, bitcast=True)
++    mag = tl.where(e == 0, m.to(tl.float32) * 1.953125e-3, mag)  # 2^-9
++    return tl.where((b >> 7) & 1 == 1, -mag, mag)
++
++
++@triton.autotune(
++    configs=[
++        triton.Config({"BN": 32}, num_warps=4, num_stages=2),
++        triton.Config({"BN": 64}, num_warps=4, num_stages=2),
++        triton.Config({"BN": 64}, num_warps=8, num_stages=2),
++        triton.Config({"BN": 64}, num_warps=4, num_stages=3),
++        triton.Config({"BN": 128}, num_warps=8, num_stages=2),
++    ],
++    # The key deliberately excludes the padded length: chunked prefill hands
++    # this kernel a different padded length on nearly every call, and keying on
++    # it re-runs the autotune benchmark per length — measured as a net
++    # slowdown on a 32K needle run. The config choice is insensitive to the
++    # padded length (the grid adapts), so one tune per head count is enough.
++    key=["H"],
++)
++@triton.jit
++def _fused_paged_indexer_kernel(
++    CACHE_I32,
++    Q4,
++    W,
++    PT,
++    OUT,
++    s_q4_b,
++    s_q4_j,
++    s_q4_h,
++    s_w_b,
++    s_pt_b,
++    s_out_b,
++    PADDED_EFF,
++    H: tl.constexpr,
++    BN: tl.constexpr,
++):
++    # program_id is int32 and Triton does not promote int multiplies: at
++    # 1M-context prefill shapes the row base pid_b * s_out_b crosses 2^31
++    # (bisected: first IMA exactly one step past B*msl = 2^31), so every
++    # per-row base below is computed in int64. Same class of bug as the
++    # vLLM-side indexer overflow (vllm#50576).
++    pid_b = tl.program_id(0).to(tl.int64)
++    pid_n = tl.program_id(1)
++    offs_n = pid_n * BN + tl.arange(0, BN)
++    n_mask = offs_n < PADDED_EFF
++
++    page_idx = offs_n // 64
++    tok = offs_n % 64
++    pids = tl.load(PT + pid_b * s_pt_b + page_idx, mask=n_mask, other=0)
++    pids = tl.maximum(pids, 0).to(tl.int64)  # clamp(min=0), as the torch path does
++
++    # Value section: [BN, 32] int32, 4 bytes per load.
++    w_ptrs = CACHE_I32 + (pids * 2112 + tok.to(tl.int64) * 32)
++    kv_w = tl.load(
++        w_ptrs[:, None] + tl.arange(0, 32)[None, :], mask=n_mask[:, None], other=0
++    )
++    b0 = kv_w & 0xFF
++    b1 = (kv_w >> 8) & 0xFF
++    b2 = (kv_w >> 16) & 0xFF
++    b3 = (kv_w >> 24) & 0xFF
++    kv0 = _e4m3_to_f32(b0).to(tl.bfloat16)
++    kv1 = _e4m3_to_f32(b1).to(tl.bfloat16)
++    kv2 = _e4m3_to_f32(b2).to(tl.bfloat16)
++    kv3 = _e4m3_to_f32(b3).to(tl.bfloat16)
++
++    # q is pre-arranged as [B, 4, H, 32]: byte j of word w is channel 4w+j,
++    # which lives at q4[b, j, h, w].
++    offs_h = tl.arange(0, H)
++    offs_k = tl.arange(0, 32)
++    q_base = Q4 + pid_b * s_q4_b
++    q0 = tl.load(q_base + 0 * s_q4_j + offs_h[:, None] * s_q4_h + offs_k[None, :])
++    q1 = tl.load(q_base + 1 * s_q4_j + offs_h[:, None] * s_q4_h + offs_k[None, :])
++    q2 = tl.load(q_base + 2 * s_q4_j + offs_h[:, None] * s_q4_h + offs_k[None, :])
++    q3 = tl.load(q_base + 3 * s_q4_j + offs_h[:, None] * s_q4_h + offs_k[None, :])
++
++    acc = tl.dot(kv0, tl.trans(q0))  # [BN, H], fp32 accumulation throughout
++    acc += tl.dot(kv1, tl.trans(q1))
++    acc += tl.dot(kv2, tl.trans(q2))
++    acc += tl.dot(kv3, tl.trans(q3))
++
++    # Per-head ReLU before the weighted head sum — this is the operator; the
++    # head dimension cannot be folded through it (see the #33271 discussion).
++    acc = tl.maximum(acc, 0.0)
++    wv = tl.load(W + pid_b * s_w_b + offs_h).to(tl.float32)
++    red = tl.sum(acc * wv[None, :], axis=1)  # [BN]
++
++    sc_i = tl.load(
++        CACHE_I32 + (pids * 2112 + 2048 + tok.to(tl.int64)), mask=n_mask, other=0
++    )
++    red = red * sc_i.to(tl.float32, bitcast=True)  # scale after the head sum
++    tl.store(OUT + pid_b * s_out_b + offs_n, red, mask=n_mask)
++
++
++def fused_paged_mqa_logits(
++    q_fp8,
++    kvcache_fp8,
++    weight,
++    seq_lens,
++    page_table,
++    deep_gemm_metadata,
++    max_seq_len,
++    clean_logits=True,
++):
++    """Signature and semantics match ``fp8_paged_mqa_logits_torch_sm120``."""
++    _ = deep_gemm_metadata
++    assert clean_logits is False
++    batch_size, _, num_heads, head_dim = q_fp8.shape
++    assert head_dim == 128 and kvcache_fp8.shape[1:] == (64, 1, 132)
++    device = q_fp8.device
++    max_pages = page_table.shape[1]
++    padded_eff = min(max_pages * 64, max_seq_len)
++
++    cache_i32 = kvcache_fp8.view(-1).view(torch.int32)
++    q4 = (
++        q_fp8[:, 0]
++        .to(torch.bfloat16)
++        .view(batch_size, num_heads, 32, 4)
++        .permute(0, 3, 1, 2)
++        .contiguous()
++    )  # [B, 4, H, 32]
++    w32 = weight if weight.dtype == torch.float32 else weight.float()
++
++    # empty, not full(-inf): consumers bound reads by seq_lens (see the
++    # torch-path comment); a full-width fill is pure ceiling tax per call.
++    logits = torch.empty(
++        (batch_size, max_seq_len), dtype=torch.float32, device=device
++    )
++    grid = lambda meta: (batch_size, triton.cdiv(padded_eff, meta["BN"]))
++    _fused_paged_indexer_kernel[grid](
++        cache_i32,
++        q4,
++        w32,
++        page_table,
++        logits,
++        q4.stride(0),
++        q4.stride(1),
++        q4.stride(2),
++        w32.stride(0),
++        page_table.stride(0),
++        logits.stride(0),
++        padded_eff,
++        H=num_heads,
++    )
++    # Tail exactly as the torch path: every invalid position becomes -inf.
++    positions = torch.arange(max_seq_len, device=device)
++    invalid = positions[None, :] >= seq_lens.reshape(batch_size)[:, None]
++    logits.masked_fill_(invalid, float("-inf"))
++    return logits
+diff --git a/python/sglang/kernels/ops/attention/flash_mla_sm120.py b/python/sglang/kernels/ops/attention/flash_mla_sm120.py
+index ec43c55089dd..d681c42b69a0 100644
+--- a/python/sglang/kernels/ops/attention/flash_mla_sm120.py
++++ b/python/sglang/kernels/ops/attention/flash_mla_sm120.py
+@@ -208,6 +208,15 @@ def _sm120_sparse_decode_fwd(
+ # SM120 FlashMLA: default FlashInfer (CUTLASS SM120 sparse MLA decode).
+ # Override with SGLANG_SM120_FLASHMLA_BACKEND=triton|torch to force fallback.
+ _sm120_default_backend = envs.SGLANG_SM120_FLASHMLA_BACKEND.get()
++if _sm120_default_backend == "flashinfer" and (
++    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0)
++):
++    # The FlashInfer path is CUTLASS compiled for SM120 only. Every other
++    # architecture arrives here precisely because it has no CUDA sparse-decode
++    # kernel, so defaulting it into one that does not exist just trades one
++    # crash for another. Pick the portable Triton implementation instead; the
++    # env var above still forces `torch` when debugging.
++    _sm120_default_backend = "triton"
+ 
+ 
+ def flash_mla_with_kvcache_sm120(**kwargs):
+diff --git a/python/sglang/kernels/ops/attention/flash_mla_sm120_triton.py b/python/sglang/kernels/ops/attention/flash_mla_sm120_triton.py
+index 20ffb4d3cbab..5a2f7a4e9a17 100644
+--- a/python/sglang/kernels/ops/attention/flash_mla_sm120_triton.py
++++ b/python/sglang/kernels/ops/attention/flash_mla_sm120_triton.py
+@@ -37,172 +37,332 @@
+ _SCALE_STRIDE = 8  # bytes per token in scale section
+ 
+ 
++# Multi-head variant: one program handles BLOCK_H heads and reads each KV tile
++# once. The original grid=(B, H) made all 64 query heads re-read the same KV --
++# MLA has a single KV head -- so KV traffic was amplified 64x. Measured on A800
++# that lands at 0.07% of peak.
++# ────────────────────────────────────────────────────────────────────────────
++@triton.jit
++def _e4m3_scaled(b, sc):
++    """Decode an E4M3 byte and its E8M0 scale byte to float32 in one step.
++
++    The two-step form is: (1) assemble 2^(e-7) * (1 + m/8), (2) multiply by
++    exp2(sc - 127). Both steps only move the exponent. The product's exponent is
++    (e - 7) + (sc - 127), so writing e + sc - 7 straight into the float32
++    exponent field already gives the final value -- one integer add, and both
++    the exp2 and the multiply disappear.
++
++      e > 0 : exponent field e + sc - 7, mantissa m << 20
++      e == 0: subnormal, value = m * 2^-9 * 2^(sc-127) = m * 2^(sc-136).
++              Also done by assembling an exponent: let the float multiply do the
++              normalisation of m, against a pure power of two.
++    """
++    e = (b >> 3) & 0xF
++    m = b & 0x7
++    # Clamp the assembled exponent to the finite float32 range: garbage scale
++    # bytes (e.g. from a masked/never-written slot) would otherwise assemble
++    # exponent <= 0 (sign-bit garbage) or >= 255 (inf/NaN). The true value in
++    # both regimes underflows/overflows anyway, and masked lanes are zeroed by
++    # the caller, so clamping is exact for all reachable inputs.
++    exp_n = tl.minimum(tl.maximum(e + sc - 7, 1), 254)
++    v = ((exp_n << 23) | (m << 20)).to(tl.float32, bitcast=True)
++    # Subnormal: m * 2^(sc-136). Exponent field is sc-136+127 = sc-9; build that
++    # power of two and scale it by m. For sc <= 9 the true value underflows to
++    # zero; clamp instead of assembling a garbage exponent.
++    exp_s = tl.minimum(tl.maximum(sc - 9, 0), 254)
++    sub = m.to(tl.float32) * (exp_s << 23).to(tl.float32, bitcast=True)
++    sub = tl.where(sc <= 9, 0.0, sub)
++    v = tl.where(e == 0, sub, v)
++    return tl.where((b >> 7) & 1 == 1, -v, v)
++
++
++@triton.jit
++def _e4m3_to_f32(b):
++    """Decode E4M3 (float8_e4m3fn) to float32 with bit arithmetic, no LUT.
++
++    A 256-entry lookup table cost 65% of kernel time (15.02 ms -> 5.28 ms once
++    removed): one gather per element, with every lane hitting a different
++    address, serialises on shared-memory bank conflicts.
++
++    e4m3fn is 1 sign / 4 exponent (bias 7) / 3 mantissa bits, with no inf.
++      e>0 : (-1)^s * 2^(e-7) * (1 + m/8)
++      e == 0: (-1)^s * 2^-6 * (m/8) = (-1)^s * m * 2^-9   (subnormal)
++
++    Normals are assembled directly: an exponent field of e + 120 gives
++    2^(e+120-127) = 2^(e-7), and the mantissa shifts left by 20 to sit in the
++    top 3 bits of float32's 23-bit field. The sign is applied as a float
++    negation to avoid overflowing 1 << 31 in int32.
++
++    Note the one behavioural difference from a table: the two NaN encodings
++    (0x7F / 0xFF) decode to +-480 rather than NaN. A KV cache should not contain
++    NaN, and every other bit pattern is exact.
++    """
++    e = (b >> 3) & 0xF
++    m = b & 0x7
++    mag = (((e + 120) << 23) | (m << 20)).to(tl.float32, bitcast=True)
++    mag = tl.where(e == 0, m.to(tl.float32) * 1.953125e-3, mag)  # 2^-9
++    return tl.where((b >> 7) & 1 == 1, -mag, mag)
++
++
+ @triton.autotune(
+     configs=[
+-        triton.Config({"BLOCK_T": 16}, num_warps=4, num_stages=2),
+-        triton.Config({"BLOCK_T": 16}, num_warps=8, num_stages=2),
+-        triton.Config({"BLOCK_T": 32}, num_warps=8, num_stages=2),
++        # The candidate set follows measurement, not intuition. Broadcasting the
++        # scales freed enough shared memory that the best BLOCK_T moved from 32
++        # to 16 (9.31 vs 13.42 ms, same cold-cache methodology) -- worth
++        # re-sweeping after every change.
++        # BLOCK_T=8 does not compile: tl.dot requires a minimum dimension of 16.
++        # On num_warps: acc[64, 512] in fp32 is 32768 floats, which over 128
++        # threads is 256 registers/thread, past Ampere's 255 limit. warps=4 still
++        # measures fastest -- the spill costs less than doubling the threads.
++        triton.Config(
++            {"BLOCK_T": 16, "BLOCK_H": 64, "LOOP_STAGES": 2}, num_warps=4, num_stages=2
++        ),
++        triton.Config(
++            {"BLOCK_T": 16, "BLOCK_H": 64, "LOOP_STAGES": 3}, num_warps=4, num_stages=2
++        ),
++        triton.Config(
++            {"BLOCK_T": 16, "BLOCK_H": 64, "LOOP_STAGES": 4}, num_warps=4, num_stages=2
++        ),
++        triton.Config(
++            {"BLOCK_T": 16, "BLOCK_H": 64, "LOOP_STAGES": 6}, num_warps=4, num_stages=2
++        ),
++        triton.Config(
++            {"BLOCK_T": 16, "BLOCK_H": 64, "LOOP_STAGES": 3}, num_warps=4, num_stages=3
++        ),
++        triton.Config(
++            {"BLOCK_T": 32, "BLOCK_H": 64, "LOOP_STAGES": 2}, num_warps=4, num_stages=2
++        ),
++        triton.Config(
++            {"BLOCK_T": 32, "BLOCK_H": 64, "LOOP_STAGES": 3}, num_warps=4, num_stages=2
++        ),
++        triton.Config(
++            {"BLOCK_T": 16, "BLOCK_H": 32, "LOOP_STAGES": 3}, num_warps=4, num_stages=2
++        ),
++        triton.Config(
++            {"BLOCK_T": 32, "BLOCK_H": 32, "LOOP_STAGES": 3}, num_warps=8, num_stages=2
++        ),
+     ],
+     key=["topk_rounded"],
+ )
+ @triton.jit
+-def _tiled_sparse_decode_kernel(
+-    # Q: [B, H, D] bf16
++def _tiled_sparse_decode_kernel_mh(
+     Q_ptr,
+-    # Paged KV cache — three typed views of same underlying memory
+-    cache_fp8_ptr,  # float8_e4m3fn flat (1 byte/elem) — for nope
+-    cache_uint8_ptr,  # uint8 flat (1 byte/elem) — for scales
+-    cache_bf16_ptr,  # bfloat16 flat (2 bytes/elem) — for rope
+-    # Indices: [B, topk] int32
++    cache_i32_ptr,
++    cache_uint8_ptr,
++    cache_bf16_ptr,
+     indices_ptr,
+-    # Valid lengths: [B] int32
+     topk_len_ptr,
+-    # Output: [B, H, D] bf16 and LSE: [B, H] float32
+     O_ptr,
+     LSE_ptr,
+-    # Scalars
+     sm_scale: tl.float32,
+     page_size: tl.int32,
+     page_bytes: tl.int64,
+-    scale_section_off: tl.int64,  # page_size * 576
++    scale_section_off: tl.int64,
+     H: tl.int32,
+     topk: tl.int32,
+-    topk_rounded: tl.int32,  # for autotune key
++    topk_rounded: tl.int32,
+     has_topk_len: tl.constexpr,
+-    # Strides
+     stride_qb: tl.int32,
+     stride_qh: tl.int32,
+     stride_ob: tl.int32,
+     stride_oh: tl.int32,
+-    stride_ib: tl.int32,  # indices batch stride
+-    # Constexprs
+-    NOPE_PAD: tl.constexpr,  # 512 (padded from 448)
+-    ROPE_DIM: tl.constexpr,  # 64
+-    NOPE_DIM_RT: tl.int32,  # 448 (runtime, for masking)
+-    BLOCK_T: tl.constexpr,  # tokens per tile (16 or 32)
++    stride_ib: tl.int32,
++    NOPE_PAD: tl.constexpr,
++    ROPE_DIM: tl.constexpr,
++    NOPE_DIM_RT: tl.int32,
++    BLOCK_T: tl.constexpr,
++    BLOCK_H: tl.constexpr,
++    LOOP_STAGES: tl.constexpr,
+ ):
+-    """Tiled sparse decode: vectorized gather + QK + softmax + V accumulation.
+-
+-    Grid: (B, H) — one block per (batch, head) pair.
+-    Each block processes all topk tokens in tiles of BLOCK_T.
+-    """
++    """Grid is (B, ceil(H / BLOCK_H)). Each KV tile is read once; QK and PV both
++    reuse it across the head dimension through tl.dot."""
+     bid = tl.program_id(0)
+-    hid = tl.program_id(1)
+-
+-    # ---- Load Q for this (batch, head) ----
+-    q_base = bid * stride_qb + hid * stride_qh
+-    nope_offs = tl.arange(0, NOPE_PAD)  # [512]
+-    nope_mask = nope_offs < NOPE_DIM_RT  # [512], True for [0:448]
+-    rope_offs = tl.arange(0, ROPE_DIM)  # [64]
+-
+-    q_nope = tl.load(Q_ptr + q_base + nope_offs, mask=nope_mask, other=0.0)
+-    q_nope = q_nope.to(tl.float32) * sm_scale
+-    q_rope = tl.load(Q_ptr + q_base + NOPE_DIM_RT + rope_offs)
+-    q_rope = q_rope.to(tl.float32) * sm_scale
++    hblk = tl.program_id(1)
++
++    h_offs = hblk * BLOCK_H + tl.arange(0, BLOCK_H)  # [BLOCK_H]
++    h_mask = h_offs < H
++
++    nope_offs = tl.arange(0, NOPE_PAD)
++    rope_offs = tl.arange(0, ROPE_DIM)
++
++    # ---- Q: [BLOCK_H, NOPE_PAD] / [BLOCK_H, ROPE_DIM] ----
++    # sm_scale is applied in fp32 after the dot rather than folded into q, which
++    # would round it in bf16 first.
++    q_base = bid * stride_qb
++    q_ptrs = Q_ptr + q_base + h_offs[:, None] * stride_qh
++    # KV is loaded as int32 (4 bytes at a time), which yields an interleaved
++    # layout grouped every 4 columns. Rather than de-interleave the KV, q is
++    # split the same way into 4 slices and the 4 dots are summed: a dot product
++    # does not care about the order of the contracted dimension, so applying the
++    # same permutation to both sides is exactly equivalent.
++    w_offs = tl.arange(0, NOPE_PAD // 4)  # [128]
++    q_n0 = tl.load(q_ptrs + (w_offs * 4 + 0)[None, :], mask=h_mask[:, None], other=0.0)
++    q_n1 = tl.load(q_ptrs + (w_offs * 4 + 1)[None, :], mask=h_mask[:, None], other=0.0)
++    q_n2 = tl.load(q_ptrs + (w_offs * 4 + 2)[None, :], mask=h_mask[:, None], other=0.0)
++    q_n3 = tl.load(q_ptrs + (w_offs * 4 + 3)[None, :], mask=h_mask[:, None], other=0.0)
++    q_rope = tl.load(
++        q_ptrs + NOPE_DIM_RT + rope_offs[None, :], mask=h_mask[:, None], other=0.0
++    )
+ 
+-    # ---- Valid token count ----
+     valid_topk = topk
+     if has_topk_len:
+         valid_topk = tl.load(topk_len_ptr + bid).to(tl.int32)
+         valid_topk = tl.minimum(valid_topk, topk)
+ 
+-    # ---- Online softmax state (base-2 math for SM120 efficiency) ----
+-    m_i: tl.float32 = -1e30
+-    l_i: tl.float32 = 0.0
+-    acc_nope = tl.zeros([NOPE_PAD], dtype=tl.float32)
+-    acc_rope = tl.zeros([ROPE_DIM], dtype=tl.float32)
+-
+-    # ---- Precompute constant index vectors ----
+-    group_ids = (nope_offs // 64).to(tl.int64)  # [NOPE_PAD], scale group for each dim
+-    t_offs = tl.arange(0, BLOCK_T)  # [BLOCK_T], token offsets within tile
+-
+-    # ---- Process tokens in tiles of BLOCK_T ----
+-    for tile_start in range(0, topk, BLOCK_T):
+-        t_idx = tile_start + t_offs  # [BLOCK_T], global token indices
+-        t_in_bounds = t_idx < topk  # bounds for index load
+-        t_valid = t_idx < valid_topk  # bounds for actual processing
++    m_i = tl.full([BLOCK_H], -1e30, dtype=tl.float32)
++    l_i = tl.zeros([BLOCK_H], dtype=tl.float32)
++    acc_n0 = tl.zeros([BLOCK_H, NOPE_PAD // 4], dtype=tl.float32)
++    acc_n1 = tl.zeros([BLOCK_H, NOPE_PAD // 4], dtype=tl.float32)
++    acc_n2 = tl.zeros([BLOCK_H, NOPE_PAD // 4], dtype=tl.float32)
++    acc_n3 = tl.zeros([BLOCK_H, NOPE_PAD // 4], dtype=tl.float32)
++    acc_rope = tl.zeros([BLOCK_H, ROPE_DIM], dtype=tl.float32)
++
++    t_offs = tl.arange(0, BLOCK_T)
++
++    # Bound the loop by valid_topk (the actual entry count) instead of the
++    # full padded topk width. The t_valid mask already truncated at
++    # valid_topk, so per-element semantics are unchanged -- this only stops
++    # the fully-masked tail tiles from being issued at all. With short
++    # content the padded width made this kernel 74% of decode GPU time.
++    loop_end = ((valid_topk + BLOCK_T - 1) // BLOCK_T) * BLOCK_T
++    for tile_start in tl.range(0, loop_end, BLOCK_T, num_stages=LOOP_STAGES):
++        t_idx = tile_start + t_offs
++        t_in_bounds = t_idx < topk
++        t_valid = t_idx < valid_topk
+ 
+-        # Load indices for this tile: [BLOCK_T]
+         raw_indices = tl.load(
+-            indices_ptr + bid * stride_ib + t_idx,
+-            mask=t_in_bounds,
+-            other=-1,
++            indices_ptr + bid * stride_ib + t_idx, mask=t_in_bounds, other=-1
+         )
+-        idx_valid = t_valid & (raw_indices >= 0)  # [BLOCK_T] mask
++        idx_valid = t_valid & (raw_indices >= 0)
+ 
+-        # Page addressing: [BLOCK_T] (clamp for safe addressing of invalid tokens)
+         safe_indices = tl.where(idx_valid, raw_indices, tl.zeros_like(raw_indices))
+         page_ids = (safe_indices // page_size).to(tl.int64)
+         page_offs_t = (safe_indices % page_size).to(tl.int64)
+-        token_data_bases = page_ids * page_bytes + page_offs_t * 576  # [BLOCK_T] int64
+-
+-        # ---- Vectorized NOPE FP8 gather: [BLOCK_T, NOPE_PAD] ----
+-        nope_addrs = token_data_bases[:, None] + nope_offs[None, :].to(tl.int64)
+-        nope_2d_mask = idx_valid[:, None] & nope_mask[None, :]
+-        kv_nope_fp8 = tl.load(
+-            cache_fp8_ptr + nope_addrs,
+-            mask=nope_2d_mask,
+-            other=0.0,
+-        )
+-
+-        # ---- Vectorized scale gather + dequant: [BLOCK_T, NOPE_PAD] ----
++        token_data_bases = page_ids * page_bytes + page_offs_t * 576
++
++        # ---- KV nope: dequantise ----
++        # Add the int64 base to the pointer first to get a [BLOCK_T] pointer
++        # vector, then broadcast the int32 inner offsets. Doing it the other way
++        # materialises an int64 [BLOCK_T, 512] address tensor (64 x 512 x 8B =
++        # 256 KB of registers), and int64 arithmetic is slow on top of that.
++        # Reading 4 bytes at a time cuts the load count to a quarter; both the
++        # per-token base and the 576-byte stride are multiples of 4, so the
++        # alignment holds.
++        w_ptrs = cache_i32_ptr + (token_data_bases // 4)
++        kv_w = tl.load(
++            w_ptrs[:, None] + w_offs[None, :], mask=idx_valid[:, None], other=0
++        )  # [BLOCK_T, 128] int32
++        # Zero the tail past NOPE_DIM_RT on the packed word instead of on the four
++        # decoded slices: one select replaces four. A zero byte decodes through the
++        # subnormal branch to exactly 0.0, so this is not an approximation -- and it
++        # must stay a mask rather than be dropped, because the bytes past the nope
++        # section are rope bf16 reinterpreted as E4M3 and can decode to inf, which
++        # would turn a 0 * inf product into NaN. The row mask above matters for the
++        # same reason: invalid lanes are clamped to slot 0, and if that slot was
++        # never written the garbage bytes can decode to inf/NaN, which p=0 cannot
++        # cancel in the PV dot (0 * inf = NaN).
++        kv_w = tl.where((w_offs < (NOPE_DIM_RT // 4))[None, :], kv_w, 0)
++        b0 = kv_w & 0xFF
++        b1 = (kv_w >> 8) & 0xFF
++        b2 = (kv_w >> 16) & 0xFF
++        b3 = (kv_w >> 24) & 0xFF
++
++        # Scales: element 4m+j belongs to group (4m+j)//64 = m//16, since j < 4
++        # never crosses a 64-element boundary -- so all 4 slices share one index.
+         scale_bases = page_ids * page_bytes + scale_section_off + page_offs_t * 8
+-        scale_addrs = scale_bases[:, None] + group_ids[None, :]
+-        scale_raw = tl.load(
+-            cache_uint8_ptr + scale_addrs,
+-            mask=nope_2d_mask,
++        scale_base_ptrs = cache_uint8_ptr + scale_bases
++        # There are only 8 distinct scale bytes per token, but indexing by
++        # (w_offs // 16) issued 128 loads to fetch them. Loading 8 and
++        # broadcasting cuts that to a sixteenth.
++        # The broadcast expands [BLOCK_T, 8] -> [BLOCK_T, 8, 16] -> [BLOCK_T, 128].
++        s8 = tl.load(
++            scale_base_ptrs[:, None] + tl.arange(0, 8)[None, :],
++            mask=idx_valid[:, None],
+             other=127,
++        )  # [BLOCK_T, 8]
++        scale_raw = tl.reshape(
++            tl.broadcast_to(s8[:, :, None], (BLOCK_T, 8, NOPE_PAD // 4 // 8)),
++            (BLOCK_T, NOPE_PAD // 4),
+         )
+-        scale_f32 = tl.math.exp2(scale_raw.to(tl.float32) - 127.0)
+-        kv_nope = tl.where(nope_2d_mask, kv_nope_fp8.to(tl.float32) * scale_f32, 0.0)
+-
+-        # ---- Vectorized ROPE BF16 gather: [BLOCK_T, ROPE_DIM] ----
+-        rope_byte_bases = token_data_bases + 448
+-        rope_elem_bases = (rope_byte_bases // 2).to(tl.int64)
+-        rope_addrs = rope_elem_bases[:, None] + rope_offs[None, :].to(tl.int64)
++        # Tried replacing exp2 with bit assembly here (2^(s-127) is just s in the
++        # exponent field): measurably slower, 10.58 -> 12.05 ms. exp2 is a single
++        # ex2.approx instruction in hardware, so assembling bits adds work.
++        # The scale goes straight into the exponent field, no exp2.
++        sc_i = scale_raw.to(tl.int32)  # [BLOCK_T, 128]
++
++        # Zero the tail past 448: element 4m+j < 448 iff m < 112 (448/4).
++        # Folding this into the scale to save 4 wheres was also slower; reverted.
++        kv0 = _e4m3_scaled(b0, sc_i).to(tl.bfloat16)
++        kv1 = _e4m3_scaled(b1, sc_i).to(tl.bfloat16)
++        kv2 = _e4m3_scaled(b2, sc_i).to(tl.bfloat16)
++        kv3 = _e4m3_scaled(b3, sc_i).to(tl.bfloat16)
++
++        rope_base_ptrs = cache_bf16_ptr + ((token_data_bases + 448) // 2)
+         kv_rope = tl.load(
+-            cache_bf16_ptr + rope_addrs,
++            rope_base_ptrs[:, None] + rope_offs[None, :],
+             mask=idx_valid[:, None],
+             other=0.0,
+-        ).to(tl.float32)
+-
+-        # ---- Vectorized QK scores: [BLOCK_T] ----
+-        # scores[t] = dot(q_nope, kv_nope[t]) + dot(q_rope, kv_rope[t])
+-        scores = tl.sum(q_nope[None, :] * kv_nope, axis=1) + tl.sum(
+-            q_rope[None, :] * kv_rope, axis=1
+         )
+-        scores = tl.where(idx_valid, scores, -1e30)
+ 
+-        # ---- Online softmax update (base-2, tile-level) ----
+-        scores_log2 = scores * LOG2E  # [BLOCK_T]
+-        tile_max = tl.max(scores_log2)  # scalar
++        # ---- QK: [BLOCK_H, BLOCK_T], 4 nope slices plus 1 rope slice ----
++        scores = tl.dot(q_n0, tl.trans(kv0))
++        scores += tl.dot(q_n1, tl.trans(kv1))
++        scores += tl.dot(q_n2, tl.trans(kv2))
++        scores += tl.dot(q_n3, tl.trans(kv3))
++        scores += tl.dot(q_rope, tl.trans(kv_rope))
++        scores = scores * sm_scale
++        scores = tl.where(idx_valid[None, :], scores, -1e30)
++
++        scores_log2 = scores * LOG2E
++        tile_max = tl.max(scores_log2, axis=1)  # [BLOCK_H]
+         m_new = tl.maximum(m_i, tile_max)
+-
+-        alpha = tl.math.exp2(m_i - m_new)  # rescale factor
+-        p = tl.math.exp2(scores_log2 - m_new)  # [BLOCK_T] attention weights
+-        p = tl.where(idx_valid, p, 0.0)  # zero out invalid
+-
+-        l_i = l_i * alpha + tl.sum(p)
+-
+-        # ---- Vectorized V accumulation (K=V in MLA) ----
+-        # acc += sum_t(p[t] * kv[t, :]) for both nope and rope
+-        acc_nope = acc_nope * alpha + tl.sum(p[:, None] * kv_nope, axis=0)
+-        acc_rope = acc_rope * alpha + tl.sum(p[:, None] * kv_rope, axis=0)
++        alpha = tl.math.exp2(m_i - m_new)  # [BLOCK_H]
++        p = tl.math.exp2(scores_log2 - m_new[:, None])  # [BLOCK_H, BLOCK_T]
++        p = tl.where(idx_valid[None, :], p, 0.0)
++
++        l_i = l_i * alpha + tl.sum(p, axis=1)
++
++        p_b = p.to(tl.bfloat16)
++        acc_n0 = acc_n0 * alpha[:, None] + tl.dot(p_b, kv0)
++        acc_n1 = acc_n1 * alpha[:, None] + tl.dot(p_b, kv1)
++        acc_n2 = acc_n2 * alpha[:, None] + tl.dot(p_b, kv2)
++        acc_n3 = acc_n3 * alpha[:, None] + tl.dot(p_b, kv3)
++        acc_rope = acc_rope * alpha[:, None] + tl.dot(p_b, kv_rope)
+         m_i = m_new
+ 
+-    # ---- Normalize output ----
+     safe_l = tl.where(l_i > 0.0, l_i, 1.0)
+-    acc_nope = acc_nope / safe_l
+-    acc_rope = acc_rope / safe_l
+-
+-    # LSE: convert from log2 back to natural log
++    acc_rope = acc_rope / safe_l[:, None]
+     lse = tl.where(l_i > 0.0, m_i / LOG2E + tl.math.log(safe_l), float("-inf"))
+ 
+-    # ---- Store output ----
+-    o_base = bid * stride_ob + hid * stride_oh
+-    tl.store(O_ptr + o_base + nope_offs, acc_nope.to(tl.bfloat16), mask=nope_mask)
+-    tl.store(O_ptr + o_base + NOPE_DIM_RT + rope_offs, acc_rope.to(tl.bfloat16))
+-    tl.store(LSE_ptr + bid * H + hid, lse)
++    o_ptrs = O_ptr + bid * stride_ob + h_offs[:, None] * stride_oh
++    w_keep_o = (w_offs < (NOPE_DIM_RT // 4))[None, :]
++    om = h_mask[:, None] & w_keep_o
++    tl.store(
++        o_ptrs + (w_offs * 4 + 0)[None, :],
++        (acc_n0 / safe_l[:, None]).to(tl.bfloat16),
++        mask=om,
++    )
++    tl.store(
++        o_ptrs + (w_offs * 4 + 1)[None, :],
++        (acc_n1 / safe_l[:, None]).to(tl.bfloat16),
++        mask=om,
++    )
++    tl.store(
++        o_ptrs + (w_offs * 4 + 2)[None, :],
++        (acc_n2 / safe_l[:, None]).to(tl.bfloat16),
++        mask=om,
++    )
++    tl.store(
++        o_ptrs + (w_offs * 4 + 3)[None, :],
++        (acc_n3 / safe_l[:, None]).to(tl.bfloat16),
++        mask=om,
++    )
++    tl.store(
++        o_ptrs + NOPE_DIM_RT + rope_offs[None, :],
++        acc_rope.to(tl.bfloat16),
++        mask=h_mask[:, None],
++    )
++    tl.store(LSE_ptr + bid * H + h_offs, lse, mask=h_mask)
+ 
+ 
+ def _run_triton_sparse_decode(
+@@ -229,7 +389,6 @@ def _run_triton_sparse_decode(
+     total_elems = num_pages * page_bytes
+     raw_flat = k_cache.as_strided((total_elems,), (1,))
+     raw_uint8 = raw_flat.view(torch.uint8)
+-    raw_fp8 = raw_uint8.view(torch.float8_e4m3fn)
+     raw_bf16 = raw_uint8.view(torch.bfloat16)
+ 
+     # Squeeze Q: [B, H, D]
+@@ -243,10 +402,13 @@ def _run_triton_sparse_decode(
+     # Round topk for autotune key stability
+     topk_rounded = triton.next_power_of_2(topk)
+ 
+-    grid = (B, H)
+-    _tiled_sparse_decode_kernel[grid](
++    # Multi-head kernel: a batch of heads per program, KV read once per tile.
++    # The first argument becomes an int32 view of the same buffer.
++    raw_i32 = raw_uint8.view(torch.int32)
++    grid = lambda META: (B, triton.cdiv(H, META["BLOCK_H"]))
++    _tiled_sparse_decode_kernel_mh[grid](
+         q3,
+-        raw_fp8,
++        raw_i32,
+         raw_uint8,
+         raw_bf16,
+         flat_indices,
+diff --git a/python/sglang/kernels/ops/speculative/dspark/dspark_draft_model.py b/python/sglang/kernels/ops/speculative/dspark/dspark_draft_model.py
+index 5915c090b706..9653b2e19462 100644
+--- a/python/sglang/kernels/ops/speculative/dspark/dspark_draft_model.py
++++ b/python/sglang/kernels/ops/speculative/dspark/dspark_draft_model.py
+@@ -299,7 +299,13 @@ def _block_quant_stack_applies(*, wkv_linears: list[torch.nn.Module]) -> bool:
+ 
+ def _dequant_supported(linear: torch.nn.Module) -> bool:
+     """Mirrors the preconditions asserted in _dequant_linear_weight."""
+-    weight = linear.weight
++    weight = getattr(linear, "weight", None)
++    if weight is None:
++        # Quant schemes that repack the weight expose e.g. `qweight` instead
++        # (int4 marlin/AWQ); this support probe must answer False for them,
++        # not raise -- the per-linear torch fallback in execute() drives the
++        # module itself and handles them fine.
++        return False
+     if weight.dtype in (torch.bfloat16, torch.float16, torch.float32):
+         return True
+     if weight.dtype != torch.float8_e4m3fn:
+@@ -310,7 +316,8 @@ def _dequant_supported(linear: torch.nn.Module) -> bool:
+         (out_dim + block - 1) // block,
+         (in_dim + block - 1) // block,
+     )
+-    return tuple(linear.weight_scale_inv.shape) == expected_scale_shape
++    scale = getattr(linear, "weight_scale_inv", None)
++    return scale is not None and tuple(scale.shape) == expected_scale_shape
+ 
+ 
+ def _fused_commit_kv_proj_supported(*, wkv_linears: list[torch.nn.Module]) -> bool:
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 30c796851e7f..1691748be927 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -1136,6 +1136,10 @@ class Envs:
+     # Deprecated: DSV4 compressor V2 is always used.
+     SGLANG_OPT_USE_COMPRESSOR_V2 = EnvBool(True)
+     SGLANG_FP8_PAGED_MQA_LOGITS_TORCH = EnvBool(False)
++    # Opt-in lossy approximation of the DSV4 C4 indexer scoring (head fold).
++    # NOT an identity: the operator's per-head ReLU is dropped. Costs are
++    # documented at the implementation; default off.
++    SGLANG_DSV4_INDEXER_FOLD_APPROX = EnvBool(False)
+     SGLANG_TOPK_TRANSFORM_512_TORCH = EnvBool(False)
+     SGLANG_OPT_FLASHMLA_SPARSE_PREFILL = EnvBool(True)
+ 
+diff --git a/python/sglang/srt/layers/attention/deepseek_v4_backend.py b/python/sglang/srt/layers/attention/deepseek_v4_backend.py
+index f85b3bfc67e1..84bab7f1921c 100644
+--- a/python/sglang/srt/layers/attention/deepseek_v4_backend.py
++++ b/python/sglang/srt/layers/attention/deepseek_v4_backend.py
+@@ -81,6 +81,19 @@
+     from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
+ 
+ _is_sm120 = is_sm120_supported()
++# The FlashMLA sparse CUDA kernels are arch-conditional builds; the target
++# list lives in kernels/aot/cmake/flashmla.cmake: sm_90a, sm_100a, and (with
++# CUDA 13+) sm_103a. 'a' binaries do not carry forward across compute
++# capabilities, so this is an exact-match list. Naming the architectures that
++# *do* have the kernel (rather than the ones that don't) is what makes the
++# polarity right: an architecture nobody has enumerated yet falls back instead
++# of dispatching into a kernel that was never built for it.
++_flashmla_kernel_capabilities = ((9, 0), (10, 0), (10, 3))
++_use_mla_fallback = (
++    torch.cuda.get_device_capability() not in _flashmla_kernel_capabilities
++    if torch.cuda.is_available()
++    else False
++)
+ _is_cuda = is_cuda()
+ _is_xpu = is_xpu()
+ 
+@@ -136,7 +149,7 @@ def _pad_last_dim(x: T, multiples_of: int = PAGE_INDEX_ALIGNED_SIZE) -> T:
+ 
+ 
+ def _create_flashmla_metadata():
+-    if _is_sm120 or _is_xpu:
++    if _use_mla_fallback or _is_xpu:
+         return None
+     import sgl_kernel.flash_mla as flash_mla
+ 
+@@ -1698,10 +1711,10 @@ def match_num_queries(x, value):
+                     extra_indices.shape[-1] % 64 == 0
+                 ), f"{extra_indices.shape=}'s last dimension is not aligned to 64"
+ 
+-            # sparse_prefill_fwd does not support SM120.
++            # sparse_prefill_fwd needs the FlashMLA CUDA kernels.
+             if (
+                 forward_batch.forward_mode.is_extend_without_speculative()
+-                and not _is_sm120
++                and not _use_mla_fallback
+                 and (
+                     q.shape[0] > _LARGE_INDEXER_QUERY_THRESHOLD
+                     or envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.get()
+@@ -1717,7 +1730,7 @@ def match_num_queries(x, value):
+                     attn_sink=attn_sink,
+                 )
+ 
+-            if _is_sm120:
++            if _use_mla_fallback:
+                 from sglang.kernels.ops.attention.flash_mla_sm120 import (
+                     flash_mla_with_kvcache_sm120,
+                 )
+diff --git a/python/sglang/srt/layers/attention/dsv4/indexer.py b/python/sglang/srt/layers/attention/dsv4/indexer.py
+index f596caade6a9..041ff7b45ed8 100644
+--- a/python/sglang/srt/layers/attention/dsv4/indexer.py
++++ b/python/sglang/srt/layers/attention/dsv4/indexer.py
+@@ -63,6 +63,116 @@
+ 
+ _arange_cache = {}
+ 
++# deep_gemm's indexer kernels assert `arch_major in {9, 10}` inside the kernel
++# (csrc/apis/attention.hpp), so every other CUDA architecture has to take the
++# paged fallback. Naming the architectures that *do* have the kernel keeps the
++# polarity right: anything not enumerated degrades instead of dying.
++_DEEP_GEMM_INDEXER_CAPABILITIES = (9, 10)
++_has_deep_gemm_indexer = (
++    torch.cuda.is_available()
++    and torch.cuda.get_device_capability()[0] in _DEEP_GEMM_INDEXER_CAPABILITIES
++)
++
++
++def fold_paged_mqa_logits_approx(
++    q_fp8: torch.Tensor,
++    kvcache_fp8: torch.Tensor,
++    weight: torch.Tensor,
++    seq_lens: torch.Tensor,
++    page_table: torch.Tensor,
++    deep_gemm_metadata: Any,
++    max_seq_len: int,
++    clean_logits: bool = True,
++) -> torch.Tensor:
++    """Opt-in LOSSY approximation of the C4 indexer scoring (head fold).
++
++    Folds the head dimension out before the GEMM: ``q_eff = sum_h w_h q_h``,
++    then one ``[B, D] @ [D, N]`` matmul. This computes the LINEAR operator --
++    the real operator applies a per-head ReLU between the dot product and the
++    weighted head sum, and the ReLU does not commute with the fold, so this
++    path is NOT an identity and is NOT the default. It exists for workloads
++    prepared to trade top-k fidelity for indexer speed with open eyes.
++
++    Measured costs on DeepSeek-V4-Flash-0731 (live-captured inputs, 21 C4
++    layers x {32K, 128K, 256K}; the #33271 discussion carries the full grid):
++
++    - fold-vs-exact top-512 overlap: grid mean 0.748; per-layer means
++      0.55-0.88, degrading monotonically with context length; the worst
++      layer (40) bottoms at 0.11 on single rows.
++    - ~50% of per-head products are negative at every layer and depth;
++      the ReLU removes ~46% of the |w|-weighted score mass.
++    - Task-level, controlled A/B on this branch with fold engagement
++      verified: needle 128K/256K 4/4 in both modes; GSM8K full-1319 at
++      0.942 with the fold vs 0.941 exact, same harness. What the trade
++      buys on top of the exact fused kernel: 53.9 s vs 56.3 s needle wall
++      at 128K and 112.3 s vs 141.4 s at 256K, i.e. 4-21% at these lengths.
++      Those tasks are coarse; the mechanism-level divergence above is the
++      honest picture.
++
++    Taken only for prefill-sized calls where every row shares one page table
++    (single-sequence prefill); anything else falls back to the exact fused
++    path.
++    """
++    _ = deep_gemm_metadata
++    assert clean_logits is False
++    batch_size, _, num_heads, head_dim = q_fp8.shape
++    device = q_fp8.device
++
++    shared = (
++        batch_size > 1
++        and not torch.cuda.is_current_stream_capturing()
++        and bool((page_table == page_table[0:1]).all())
++    )
++    if not shared:
++        from sglang.kernels.ops.attention.dsv4.fused_paged_indexer import (
++            fused_paged_mqa_logits,
++        )
++
++        return fused_paged_mqa_logits(
++            q_fp8,
++            kvcache_fp8,
++            weight,
++            seq_lens,
++            page_table,
++            deep_gemm_metadata,
++            max_seq_len,
++            clean_logits=clean_logits,
++        )
++
++    # Decode the shared KV once (page-level layout: an 8192-byte value block
++    # then 64 fp32 scales per page), then a single folded GEMM in fp32.
++    pages = page_table[0].clamp(min=0).long()
++    pool = kvcache_fp8.shape[0]
++    flat = kvcache_fp8.reshape(pool, 8448)
++    vals = flat[:, :8192].contiguous().view(FP8_DTYPE).reshape(pool, 64, head_dim)
++    scales = flat[:, 8192:].contiguous().view(torch.float32).reshape(pool, 64)
++    kv = vals[pages].to(torch.float32).reshape(-1, head_dim)
++    sc = scales[pages].reshape(-1)
++    n_eff = min(kv.shape[0], max_seq_len)
++
++    q_eff = (weight.float().unsqueeze(-1) * q_fp8[:, 0].float()).sum(dim=1)
++    logits = torch.full(
++        (batch_size, max_seq_len), float("-inf"), dtype=torch.float32, device=device
++    )
++    # Chunk the folded GEMM along the sequence axis. Computing it whole
++    # materialises a [B, n] fp32 product -- the size of the output -- and then a
++    # second one for the scale, so the approximation would cost 2x the output on
++    # top of the output itself: measured at +1.66 GB (128K) and +3.42 GB (256K)
++    # over the exact kernel at B=8192, which is enough to OOM a pool sized for a
++    # 1M context. One chunk at a time keeps the transient at ~256 MB.
++    step = max(64, (256 << 20) // max(1, batch_size * 4))
++    for start in range(0, n_eff, step):
++        stop = min(n_eff, start + step)
++        block = q_eff @ kv[start:stop].t()
++        block *= sc[start:stop].unsqueeze(0)
++        logits[:, start:stop] = block
++        del block
++
++    positions = torch.arange(max_seq_len, device=device)
++    invalid = positions[None, :] >= seq_lens.reshape(batch_size)[:, None]
++    logits.masked_fill_(invalid, float("-inf"))
++    return logits
++
+ 
+ def fp8_paged_mqa_logits_torch(
+     q_fp8: torch.Tensor,
+@@ -179,6 +289,7 @@ def fp8_paged_mqa_logits_torch_sm120(
+     deep_gemm_metadata: Any,
+     max_seq_len: int,
+     clean_logits: bool = True,
++    out: Optional[torch.Tensor] = None,
+ ) -> torch.Tensor:
+     """CUDA-graph-compatible FP8 paged MQA logits for SM120 (vectorized, no .item())."""
+     _ = deep_gemm_metadata
+@@ -188,22 +299,31 @@ def fp8_paged_mqa_logits_torch_sm120(
+ 
+     _QUERY_CHUNK = 1024
+     if batch_size > _QUERY_CHUNK:
+-        return torch.cat(
+-            [
+-                fp8_paged_mqa_logits_torch_sm120(
+-                    q_fp8[start : start + _QUERY_CHUNK],
+-                    kvcache_fp8,
+-                    weight[start : start + _QUERY_CHUNK],
+-                    seq_lens[start : start + _QUERY_CHUNK],
+-                    page_table[start : start + _QUERY_CHUNK],
+-                    deep_gemm_metadata,
+-                    max_seq_len,
+-                    clean_logits=clean_logits,
+-                )
+-                for start in range(0, batch_size, _QUERY_CHUNK)
+-            ],
+-            dim=0,
+-        )
++        # Write each query chunk straight into one preallocated output. The
++        # previous torch.cat kept every sub-call's [chunk, max_seq_len] fp32
++        # output alive simultaneously, plus the concatenation -- at 1M context
++        # with B=8192 that is twice ~8.6 GB before any scoring work, and it is
++        # what OOMed after the chunk-size budget was fixed. The loop caps the
++        # transient at a single sub-output.
++        if out is None:
++            out = torch.empty(
++                (batch_size, max_seq_len),
++                dtype=torch.float32,
++                device=q_fp8.device,
++            )
++        for start in range(0, batch_size, _QUERY_CHUNK):
++            fp8_paged_mqa_logits_torch_sm120(
++                q_fp8[start : start + _QUERY_CHUNK],
++                kvcache_fp8,
++                weight[start : start + _QUERY_CHUNK],
++                seq_lens[start : start + _QUERY_CHUNK],
++                page_table[start : start + _QUERY_CHUNK],
++                deep_gemm_metadata,
++                max_seq_len,
++                clean_logits=clean_logits,
++                out=out[start : start + _QUERY_CHUNK],
++            )
++        return out
+ 
+     assert head_dim == 128, "Vectorized torch impl hardcodes DSV4 indexer head_dim=128"
+     assert (
+@@ -219,36 +339,111 @@ def fp8_paged_mqa_logits_torch_sm120(
+     assert clean_logits == False
+ 
+     max_pages = (max_seq_len + block_size - 1) // block_size
+-    max_padded_seq = max_pages * block_size
+ 
+     kvcache_flat = kvcache_fp8.view(-1, block_size * (head_dim + 4))
+     SCALE_OFFSET = block_size * head_dim
+ 
+     page_ids = page_table[:, :max_pages]
+-    kvcache_gathered = kvcache_flat[page_ids]
+-
+-    kv_value_raw = kvcache_gathered[..., :SCALE_OFFSET]
+-    kv_scale_raw = kvcache_gathered[..., SCALE_OFFSET:]
+-
+-    kv_value = kv_value_raw.contiguous().view(dtype=FP8_DTYPE).to(torch.bfloat16)
+-    kv_value = kv_value.view(batch_size, max_padded_seq, head_dim)
+-
+-    kv_scale = kv_scale_raw.contiguous().view(dtype=torch.float32)
+-    kv_scale = kv_scale.view(batch_size, max_padded_seq)
+-
+-    q = q_fp8[:, 0].to(torch.bfloat16)
+-
+-    score = torch.bmm(kv_value, q.transpose(1, 2))
+ 
+-    score = F.relu(score)
+-    score = score * weight.unsqueeze(1)
+-    score = score.sum(dim=2)
+-
+-    score = score * kv_scale
+-
+-    out_width = min(max_padded_seq, max_seq_len)
+-    logits = score.new_full((batch_size, max_seq_len), float("-inf"))
+-    logits[:, :out_width] = score[:, :out_width]
++    # Chunk along the sequence axis. The unchunked form materialises a
++    # [B, S, num_heads] score tensor -- num_heads times larger than the [B, S]
++    # it reduces to, and growing linearly with context -- which OOMs at 512K.
++    # Chunking is bit-identical: each output element reduces over head_dim only,
++    # so no reduction ever crosses a chunk boundary.
++    q = q_fp8[:, 0].to(torch.bfloat16)  # [B, NH, 128]
++    # The output dtype has to match the unchunked path: there the score is
++    # multiplied by fp32 weight/kv_scale, so it lands in fp32.
++    # Writing into a caller-provided buffer removes the last full-output-size
++    # transient in the chunked path: without it every 1024-row sub-call
++    # allocates its own [chunk, max_seq_len] fp32 before the copy -- the third
++    # and final allocation site the 1M OOM walked to.
++    # This reference path keeps the full-width -inf contract (registered
++    # tests assert it, and callers may compare the invalid region bitwise).
++    # The hot decode path routes to the fused kernel instead, which never
++    # pays this O(max_ctx) fill.
++    if out is not None:
++        logits = out
++        logits.fill_(float("-inf"))
++    else:
++        logits = torch.full(
++            (batch_size, max_seq_len),
++            float("-inf"),
++            dtype=torch.float32,
++            device=q_fp8.device,
++        )
++    # Peak per gathered KV token: bf16 values (head_dim * 2) + bf16 scores
++    # (num_heads * 2) + the fp32 product the weighted head sum materialises
++    # (num_heads * 4). That last term was missing from the budget: the cap
++    # held the score tensor to ~512 MB but not the score-times-weight product,
++    # which is twice its size -- at 1M context with B=8192 all eight ranks
++    # OOMed on exactly that line while the budget believed it had headroom.
++    _per = max(1, batch_size * (head_dim * 2 + num_heads * 6))
++    pages_per_chunk = max(1, min(max_pages, (512 << 20) // (_per * block_size)))
++
++    # Single-sequence prefill has an identical page_table on every row: all B
++    # query tokens address the same KV. Gathering per row copies it B times --
++    # around 70 GB of traffic at B=8192 with a 256K context. Gathering once and
++    # letting the bmm collapse to a single GEMM divides that traffic by B.
++    #
++    # The `.all()` check below is a device-to-host sync, which raises
++    # "operation not permitted when stream is capturing" inside a CUDA graph, so
++    # it is guarded by a host-side query first. Capture only happens on decode,
++    # where the batch is small enough that this path would not pay off anyway.
++    _shared = (
++        batch_size > 1
++        and not torch.cuda.is_current_stream_capturing()
++        and bool((page_ids == page_ids[0:1]).all())
++    )
++    if _shared:
++        _pg = page_ids[0]  # [max_pages]
++        for _p0 in range(0, max_pages, pages_per_chunk):
++            _p1 = min(max_pages, _p0 + pages_per_chunk)
++            _g = kvcache_flat[_pg[_p0:_p1]]  # [p, 64*132] -- gathered once
++            _n = (_p1 - _p0) * block_size
++            _kvv = (
++                _g[..., :SCALE_OFFSET]
++                .contiguous()
++                .view(dtype=FP8_DTYPE)
++                .to(torch.bfloat16)
++            ).view(
++                _n, head_dim
++            )  # [n, 128]
++            _kvs = (_g[..., SCALE_OFFSET:].contiguous().view(dtype=torch.float32)).view(
++                _n
++            )  # [n]
++            # [n,128] @ [128, B*NH] -> [n, B*NH]
++            _sc = _kvv @ q.reshape(batch_size * num_heads, head_dim).t()
++            _sc = F.relu(_sc).view(_n, batch_size, num_heads)
++            _sc = (_sc * weight.unsqueeze(0)).sum(dim=2)  # [n, B]
++            _sc = _sc.t() * _kvs.unsqueeze(0)  # [B, n]
++            _s0 = _p0 * block_size
++            _e = min(max_seq_len, _s0 + _n)
++            if _e > _s0:
++                logits[:, _s0:_e] = _sc[:, : _e - _s0]
++            del _g, _kvv, _kvs, _sc
++        _done_shared = True
++    else:
++        _done_shared = False
++
++    for _p0 in range(0, max_pages if not _done_shared else 0, pages_per_chunk):
++        _p1 = min(max_pages, _p0 + pages_per_chunk)
++        _g = kvcache_flat[page_ids[:, _p0:_p1]]
++        _n = (_p1 - _p0) * block_size
++        _kvv = (
++            _g[..., :SCALE_OFFSET].contiguous().view(dtype=FP8_DTYPE).to(torch.bfloat16)
++        ).view(batch_size, _n, head_dim)
++        _kvs = (_g[..., SCALE_OFFSET:].contiguous().view(dtype=torch.float32)).view(
++            batch_size, _n
++        )
++        _sc = torch.bmm(_kvv, q.transpose(1, 2))  # [B, _n, NH]
++        _sc = F.relu(_sc)
++        _sc = _sc * weight.unsqueeze(1)
++        _sc = _sc.sum(dim=2) * _kvs  # [B, _n]
++        _s0 = _p0 * block_size
++        _e = min(max_seq_len, _s0 + _n)
++        if _e > _s0:
++            logits[:, _s0:_e] = _sc[:, : _e - _s0]
++        del _g, _kvv, _kvs, _sc
+ 
+     positions = torch.arange(max_seq_len, device=device)
+     invalid_mask = positions.unsqueeze(0) >= seq_lens.unsqueeze(1)
+@@ -489,6 +684,11 @@ def _can_use_nonpaged_indexer(
+         # indexer cache layout. Explicitly reject HIP, NPU, and other devices.
+         if not is_cuda() or is_hip():
+             return False
++        # ... and architectures whose deep_gemm build has no indexer kernel:
++        # the assertion lives inside the kernel, so reaching it kills the
++        # scheduler rather than raising something a fallback could catch.
++        if not _has_deep_gemm_indexer:
++            return False
+         # The gather plan is built from eager, child-local ForwardBatch metadata.
+         # Rewritten, TBO-split, and graph-backed batches must use the paged path.
+         if (
+@@ -709,9 +909,44 @@ def forward_c4_indexer(
+             )
+         elif envs.SGLANG_OPT_USE_AITER_INDEXER.get():
+             fn = _aiter_fp8_paged_mqa_logits
+-        elif envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.get():
+-            if is_sm120_supported():
++        elif envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.get() or (
++            torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 8
++        ):
++            # The second disjunct routes Ampere here by default: deep_gemm's
++            # indexer kernels gate themselves to arch_major in {9, 10}, so the
++            # default branch below cannot serve SM8x at all -- requiring an env
++            # var to avoid a guaranteed crash would just be a trap.
++            if is_sm120_supported() or (
++                torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 8
++            ):
++                # Ampere needs the same CUDA-graph-safe variant (no .item())
+                 fn = fp8_paged_mqa_logits_torch_sm120
++                if envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.get():
++                    # Explicit env request: keep the torch reference variant
++                    # as the debug escape hatch instead of overriding it.
++                    pass
++                elif (
++                    envs.SGLANG_DSV4_INDEXER_FOLD_APPROX.get()
++                    and q_indexer.shape[0] >= 128
++                ):
++                    # Explicitly lossy; costs documented at the implementation.
++                    fn = fold_paged_mqa_logits_approx
++                else:
++                    # Every call takes the fused Triton kernel: same operator,
++                    # but neither the [B, S, num_heads] intermediate nor the
++                    # torch path's [B, max_pages, 8448] KV gather is ever
++                    # materialised. That gather made decode pay for the
++                    # configured context ceiling on every step (~553 MB/layer
++                    # at a 1M ceiling; single-stream decode measured 12.5 vs
++                    # 27.3 tok/s with the ceiling as the only variable). The
++                    # kernel reads pages in-kernel, is shape-static, and has
++                    # no d2h sync, so CUDA graph capture takes it fine — the
++                    # path proved to be exactly the ceiling tax.
++                    from sglang.kernels.ops.attention.dsv4.fused_paged_indexer import (
++                        fused_paged_mqa_logits,
++                    )
++
++                    fn = fused_paged_mqa_logits
+             else:
+                 fn = fp8_paged_mqa_logits_torch
+         elif is_xpu():
+diff --git a/python/sglang/srt/layers/moe/fused_moe_triton/layer.py b/python/sglang/srt/layers/moe/fused_moe_triton/layer.py
+index 8755afc3a728..f0615780453b 100644
+--- a/python/sglang/srt/layers/moe/fused_moe_triton/layer.py
++++ b/python/sglang/srt/layers/moe/fused_moe_triton/layer.py
+@@ -865,7 +865,7 @@ def weight_loader(
+         # if expert_id is None, then
+         # all the experts are loaded at the same time
+         if (
+-            not expert_id
++            expert_id is None  # `not expert_id` also caught expert 0
+             and self.quant_config is not None
+             and self.quant_config.get_name() == "mxfp4"
+             and self.quant_config.is_static_cfg()
+diff --git a/python/sglang/srt/layers/quantization/auto_round.py b/python/sglang/srt/layers/quantization/auto_round.py
+index fb34514902bd..99467211a81b 100644
+--- a/python/sglang/srt/layers/quantization/auto_round.py
++++ b/python/sglang/srt/layers/quantization/auto_round.py
+@@ -372,7 +372,6 @@ def apply_gptq_quant_layer(self, layer, prefix: str, backend: str = "auto"):
+             from sglang.srt.layers.quantization.gptq import (
+                 GPTQMarlinConfig,
+                 GPTQMarlinLinearMethod,
+-                GPTQMarlinMoEMethod,
+             )
+ 
+             quant_args_marlin = GPTQMarlinConfig(
+@@ -396,20 +395,33 @@ def apply_gptq_quant_layer(self, layer, prefix: str, backend: str = "auto"):
+             )
+ 
+         if isinstance(layer, FusedMoE):
++            # Mirror the LinearBase routing below: when the Marlin check
++            # passes, build the method through GPTQMarlinConfig -- the same
++            # constructor native GPTQ MoE checkpoints go through -- and fall
++            # back to the MoeWNA16 Triton runner otherwise. Neither of the
++            # previous arms could reach Marlin: one delegated to MoeWNA16,
++            # whose get_quant_method returns its Triton method for FusedMoE
++            # unconditionally (its use_marlin flag only routes LinearBase),
++            # and the other referenced quant_args_marlin, a variable that
++            # only exists in the marlin branch -- a latent NameError.
++            # auto-round has no act-order concept, so desc_act is False.
++            config = {
++                "quant_method": "gptq",
++                "bits": weight_bits,
++                "group_size": group_size,
++                "sym": sym,
++                "desc_act": False,
++                "lm_head": False,
++            }
+             if use_marlin:
+-                from sglang.srt.layers.quantization.moe_wna16 import MoeWNA16Config
+-
+-                config = {
+-                    "quant_method": "gptq",
+-                    "bits": weight_bits,
+-                    "group_size": group_size,
+-                    "sym": sym,
+-                    "lm_head": False,
+-                }
+-                return MoeWNA16Config.from_config(config).get_quant_method(
++                from sglang.srt.layers.quantization.gptq import GPTQMarlinConfig
++
++                return GPTQMarlinConfig.from_config(config).get_quant_method(
+                     layer, prefix
+                 )
+-            return GPTQMarlinMoEMethod(quant_args_marlin)
++            from sglang.srt.layers.quantization.moe_wna16 import MoeWNA16Config
++
++            return MoeWNA16Config.from_config(config).get_quant_method(layer, prefix)
+ 
+         if isinstance(layer, (LinearBase, ParallelLMHead)):
+             if use_marlin:
+diff --git a/python/sglang/srt/layers/quantization/mxfp4.py b/python/sglang/srt/layers/quantization/mxfp4.py
+index a5bb043c5159..e3b8066eca8c 100644
+--- a/python/sglang/srt/layers/quantization/mxfp4.py
++++ b/python/sglang/srt/layers/quantization/mxfp4.py
+@@ -304,14 +304,26 @@ def get_quant_method(
+                 return UnquantizedLinearMethod()
+             elif _is_hip:
+                 return UnquantizedLinearMethod()
++            # An MXFP4 checkpoint only serializes the MoE experts in fp4;
++            # every other linear carries plain bf16 tensors. A linear that is
++            # not on the ignore list used to fall through to `return None`,
++            # which the layer asserts against -- so one missing ignore entry
++            # (fused projections like wqkv_a are easy to miss) killed the
++            # server at load. Default them to unquantized instead: that is
++            # what the checkpoint actually holds for them.
++            return UnquantizedLinearMethod()
+         elif isinstance(layer, FusedMoE):
+             if self.is_checkpoint_mxfp4_serialized:
+                 return Mxfp4MoEMethod(prefix=prefix)
+             else:
+                 return Mxfp4DynamicQuantMoEMethod()
+         else:
+-            if self.is_checkpoint_mxfp4_serialized:
+-                raise NotImplementedError("Mxfp4 attention layer is not implemented")
++            # Attention wrappers, embeddings and other non-linear modules do
++            # not carry fp4 tensors in an MXFP4 checkpoint (only the experts
++            # do); returning None routes them through the default unquantized
++            # path, same as every other quant config does. Raising here made
++            # any model with a real attention module unloadable.
++            return None
+         return None
+ 
+     def get_scaled_act_names(self) -> List[str]:
+@@ -519,8 +531,13 @@ def process_weights_after_loading(self, layer):
+                 prepare_moe_mxfp4_layer_for_marlin,
+             )
+ 
+-            if not is_sm90_supported() and not is_sm120_supported():
+-                raise RuntimeError("MXFP4 Marlin requires SM90 or SM120.")
++            # Marlin itself targets SM80+, and its fp4 (e2m1) decode is
++            # plain bit manipulation -- the dense-path hint in this file
++            # already tells SM80-SM90 users to pick the marlin backend, and
++            # the same kernel family runs MXFP4 experts on SM8x elsewhere.
++            # Gate on the Marlin floor instead of SM90/SM120.
++            if not torch.cuda.get_device_capability()[0] >= 8:
++                raise RuntimeError("MXFP4 Marlin requires SM80 or newer.")
+             if not check_moe_marlin_supports_layer(layer, 32, allow_tile_padding=True):
+                 raise RuntimeError(
+                     "Current MXFP4 MoE layer is not supported by Marlin."
+diff --git a/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py b/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py
+index 63f477fc3eac..55fa78a141d2 100644
+--- a/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py
++++ b/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py
+@@ -53,16 +53,10 @@
+ from sglang.srt.configs.model_config import is_deepseek_dsa
+ from sglang.srt.distributed.parallel_state import graph_capture
+ from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
+-from sglang.srt.layers.cp.bcg import (
+-    PrefillCPBCGInput,
+-)
+-from sglang.srt.layers.cp.bcg import (
+-    enable_cp_v2_bcg_capture as should_enable_cp_v2_bcg_capture,
+-)
+-from sglang.srt.layers.cp.bcg import (
+-    execute_prefill_cp_bcg,
+-    filter_prefill_cp_bcg_capture_num_tokens,
+-)
++
++if TYPE_CHECKING:
++    from sglang.srt.layers.cp.bcg import PrefillCPBCGInput
++
+ from sglang.srt.layers.dp_attention import (
+     DpPaddingMode,
+     set_dp_buffer_len,
+@@ -458,10 +452,26 @@ def __init__(self, model_runner: ModelRunner):
+                 }
+ 
+         server_args = model_runner.server_args
++        # bcg and this module import each other: bcg's top level needs
++        # runner.shape_key (which triggers the package __init__, whose top
++        # level imports this module), and this module needs these two names
++        # from bcg. Top-level mutual imports crash whichever side is imported
++        # first; deferring the runner->bcg edge to first use breaks the cycle.
++        from sglang.srt.layers.cp.bcg import (
++            PrefillCPBCGInput,
++        )
++        from sglang.srt.layers.cp.bcg import (
++            enable_cp_v2_bcg_capture as should_enable_cp_v2_bcg_capture,
++        )
++
+         self.enable_cp_v2_bcg_capture = isinstance(
+             self.backend, BreakableCudaGraphBackend
+         ) and should_enable_cp_v2_bcg_capture(server_args)
+         if self.enable_cp_v2_bcg_capture:
++            from sglang.srt.layers.cp.bcg import (
++                filter_prefill_cp_bcg_capture_num_tokens,
++            )
++
+             self.capture_num_tokens = filter_prefill_cp_bcg_capture_num_tokens(
+                 self.capture_num_tokens, server_args
+             )
+@@ -1725,6 +1735,8 @@ def execute(
+                 self._prepare_chunked_prefix_replay(shape_key, forward_batch)
+ 
+             if self.enable_cp_v2_bcg_capture:
++                from sglang.srt.layers.cp.bcg import execute_prefill_cp_bcg
++
+                 output = execute_prefill_cp_bcg(
+                     self,
+                     forward_batch,
+diff --git a/python/sglang/srt/models/deepseek_v2.py b/python/sglang/srt/models/deepseek_v2.py
+index 61a4be7356ad..b4921e9e17ce 100644
+--- a/python/sglang/srt/models/deepseek_v2.py
++++ b/python/sglang/srt/models/deepseek_v2.py
+@@ -352,6 +352,8 @@ def forward(
+             if (
+                 gemm_output_zero_allocator is not None
+                 and x.shape[0] <= 256
++                # A packed layer has qweight, not weight.
++                and getattr(self.gate_up_proj, "weight", None) is not None
+                 and self.gate_up_proj.weight.dtype == torch.uint8
+             ):
+                 y = gemm_output_zero_allocator.allocate(
+@@ -366,6 +368,7 @@ def forward(
+         if (
+             self.swiglu_limit is not None
+             and not self.down_proj.reduce_results
++            and getattr(self.down_proj, "weight", None) is not None
+             and self.down_proj.weight.dtype == torch.uint8
+             and hasattr(self.down_proj, "weight_scale_inv")
+         ):
+@@ -771,13 +774,14 @@ def __init__(
+                 self.shared_experts._enable_nvfp4_gemm_swiglu_fusion = True
+                 self.shared_experts.down_proj._accepts_prequantized_fp4 = True
+             self._shared_expert_tp1 = _shared_expert_use_tp1
+-            is_packed_weight = hasattr(
+-                self.shared_experts.gate_up_proj.quant_method, "quant_config"
+-            ) and self.shared_experts.gate_up_proj.quant_method.quant_config.get_name() in {
+-                "awq",
+-                "awq_marlin",
+-                "moe_wna16",
+-            }
++            # Ask the layer that was built, not a list of quantization names.
++            # Any packed layout stores qweight/qzeros/scales and exposes no plain
++            # `weight`, so this covers gptq and auto_round without naming them --
++            # the enumeration below used to miss both, and the two dtype reads
++            # that follow raise AttributeError on a layer it failed to classify.
++            is_packed_weight = (
++                getattr(self.shared_experts.gate_up_proj, "weight", None) is None
++            )
+             self.shared_experts_is_int8 = (
+                 not is_packed_weight
+                 and self.shared_experts.gate_up_proj.weight.dtype == torch.int8
+@@ -1952,19 +1956,18 @@ def __init__(
+         )
+ 
+         self.has_fused_proj = hasattr(self, "fused_qkv_a_proj_with_mqa")
+-        self.is_packed_weight = (
+-            self.has_fused_proj
+-            and hasattr(self.fused_qkv_a_proj_with_mqa.quant_method, "quant_config")
+-            and self.fused_qkv_a_proj_with_mqa.quant_method.quant_config.get_name()
+-            in {"awq", "awq_marlin", "moe_wna16"}
++        self.is_packed_weight = self.has_fused_proj and (
++            getattr(self.fused_qkv_a_proj_with_mqa, "weight", None) is None
+         )
+         self._use_min_latency_fused_a_gemm: bool | None = None
+         self.fused_a_gemm_backend = "auto"
+ 
+         self.has_q_b_proj = hasattr(self, "q_b_proj")
+         q_b_proj_verified_shapes = {(2048, 2048), (4096, 2048)}
+-        self._q_b_proj_verified_shape = self.has_q_b_proj and (
+-            tuple(self.q_b_proj.weight.shape) in q_b_proj_verified_shapes
++        self._q_b_proj_verified_shape = (
++            self.has_q_b_proj
++            and getattr(self.q_b_proj, "weight", None) is not None
++            and tuple(self.q_b_proj.weight.shape) in q_b_proj_verified_shapes
+         )
+         self._use_min_latency_q_b_gemm: bool | None = None
+ 
+diff --git a/python/sglang/srt/models/deepseek_v4_dspark.py b/python/sglang/srt/models/deepseek_v4_dspark.py
+index 2b01ec2e2a08..c37cdf4c03e1 100644
+--- a/python/sglang/srt/models/deepseek_v4_dspark.py
++++ b/python/sglang/srt/models/deepseek_v4_dspark.py
+@@ -845,6 +845,31 @@ def _assert_confidence_head_loaded(
+                 f"or disable the confidence head (enable_confidence_head=False)."
+             )
+ 
++    @staticmethod
++    def _remap_mtp_rest(rest: str) -> str:
++        """Rename an ``mtp.<stage>.``-relative checkpoint path to the module tree.
++
++        The ``.scale`` rename is anchored at the suffix: packed checkpoints
++        (gptq / awq / auto_round) store their scales as ``.scales``, and a
++        substring replace turns that into ``.weight_scale_invs`` — which
++        matches no parameter and is dropped with only a warning, so the draft
++        "loads" with uninitialised weights and the speculative accept rate
++        silently pins to zero. The target model's loader anchors this same
++        rename at the suffix already.
++        """
++        rest = rest.replace("attn.", "self_attn.", 1)
++        rest = rest.replace("ffn.", "mlp.", 1)
++        rest = rest.replace("attn_norm.", "input_layernorm.", 1)
++        rest = rest.replace("ffn_norm.", "post_attention_layernorm.", 1)
++        rest = rest.replace(".w1.", ".gate_proj.")
++        rest = rest.replace(".w2.", ".down_proj.")
++        rest = rest.replace(".w3.", ".up_proj.")
++        rest = rest.replace(".gate.tid2eid", ".topk.tid2eid")
++        rest = rest.replace(".gate.bias", ".gate.e_score_correction_bias")
++        if rest.endswith(".scale"):
++            rest = rest[: -len(".scale")] + ".weight_scale_inv"
++        return rest
++
+     def _remap_dspark_weight_name(self, name: str) -> Optional[str]:
+         if name.startswith(("embed.", "embed_tokens.", "head.", "lm_head.")):
+             return None
+@@ -866,18 +891,7 @@ def _remap_dspark_weight_name(self, name: str) -> Optional[str]:
+                 return None
+             return f"confidence_head.{rest[len('confidence_head.'):]}"
+ 
+-        mapped_rest = rest
+-        mapped_rest = mapped_rest.replace("attn.", "self_attn.", 1)
+-        mapped_rest = mapped_rest.replace("ffn.", "mlp.", 1)
+-        mapped_rest = mapped_rest.replace("attn_norm.", "input_layernorm.", 1)
+-        mapped_rest = mapped_rest.replace("ffn_norm.", "post_attention_layernorm.", 1)
+-        mapped_rest = mapped_rest.replace(".w1.", ".gate_proj.")
+-        mapped_rest = mapped_rest.replace(".w2.", ".down_proj.")
+-        mapped_rest = mapped_rest.replace(".w3.", ".up_proj.")
+-        mapped_rest = mapped_rest.replace(".gate.tid2eid", ".topk.tid2eid")
+-        mapped_rest = mapped_rest.replace(".gate.bias", ".gate.e_score_correction_bias")
+-        mapped_rest = mapped_rest.replace(".scale", ".weight_scale_inv")
+-        return f"stages.{stage_id}.{mapped_rest}"
++        return f"stages.{stage_id}.{self._remap_mtp_rest(rest)}"
+ 
+ 
+ EntryClass = [DeepseekV4ForCausalLMDSpark]
+diff --git a/test/registered/kernels/ops/attention/test_flash_mla_backends.py b/test/registered/kernels/ops/attention/test_flash_mla_backends.py
+index 17867fb39454..e6f68d401621 100644
+--- a/test/registered/kernels/ops/attention/test_flash_mla_backends.py
++++ b/test/registered/kernels/ops/attention/test_flash_mla_backends.py
+@@ -60,6 +60,11 @@
+ _BYTES_PER_TOKEN = _NOPE_ROPE_STRIDE + _SCALE_STRIDE  # 576 + 8 = 584
+ 
+ _IS_SM120 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 0)
++# Everything below exercises the Triton and PyTorch paths, which are portable.
++# Gating the whole file on SM120 meant the Triton-vs-torch oracle never ran on
++# the architectures that actually reach the Triton fallback. Only the FlashInfer
++# case needs SM120, and it guards itself.
++_HAS_CUDA = torch.cuda.is_available()
+ 
+ 
+ def _build_kvcache(
+@@ -187,7 +192,7 @@ def _build_q_indices(
+     return q, indices
+ 
+ 
+-@unittest.skipUnless(_IS_SM120, "SM120 (compute capability 12.0) required")
++@unittest.skipUnless(_HAS_CUDA, "CUDA required")
+ class TestGatherAndDequant(CustomTestCase):
+     @classmethod
+     def setUpClass(cls):
+@@ -237,7 +242,7 @@ def test_dequant_handles_full_page_range(self):
+         )
+ 
+ 
+-@unittest.skipUnless(_IS_SM120, "SM120 (compute capability 12.0) required")
++@unittest.skipUnless(_HAS_CUDA, "CUDA required")
+ class TestSparseDecodeTritonVsTorch(CustomTestCase):
+     @classmethod
+     def setUpClass(cls):
+@@ -350,7 +355,7 @@ def test_triton_vs_torch_negative_indices_are_masked(self):
+         )
+ 
+ 
+-@unittest.skipUnless(_IS_SM120, "SM120 (compute capability 12.0) required")
++@unittest.skipUnless(_HAS_CUDA, "CUDA required")
+ class TestApplyAttnSink(CustomTestCase):
+     @classmethod
+     def setUpClass(cls):
+@@ -393,7 +398,7 @@ def test_sink_dead_lse_stays_zero(self):
+         )
+ 
+ 
+-@unittest.skipUnless(_IS_SM120, "SM120 (compute capability 12.0) required")
++@unittest.skipUnless(_HAS_CUDA, "CUDA required")
+ class TestMergePartialAttn(CustomTestCase):
+     @classmethod
+     def setUpClass(cls):
+@@ -435,7 +440,7 @@ def test_one_dead_branch_passes_through(self):
+         torch.testing.assert_close(merged_lse, lse1, atol=1e-5, rtol=1e-5)
+ 
+ 
+-@unittest.skipUnless(_IS_SM120, "SM120 (compute capability 12.0) required")
++@unittest.skipUnless(_HAS_CUDA, "CUDA required")
+ class TestEntryPointDispatch(CustomTestCase):
+     @classmethod
+     def setUpClass(cls):
+@@ -475,6 +480,8 @@ def test_flashinfer_backend_matches_triton(self):
+         """FlashInfer SM120 sparse MLA decode matches Triton reference."""
+         import importlib
+ 
++        if not _IS_SM120:
++            self.skipTest("SM120 (compute capability 12.0) required")
+         if importlib.util.find_spec("flashinfer.sparse_mla_sm120") is None:
+             self.skipTest("FlashInfer SM120 sparse MLA not available")
+ 
+diff --git a/test/registered/kernels/ops/attention/test_fold_paged_indexer_approx.py b/test/registered/kernels/ops/attention/test_fold_paged_indexer_approx.py
+new file mode 100644
+index 000000000000..31a392ab6ebf
+--- /dev/null
++++ b/test/registered/kernels/ops/attention/test_fold_paged_indexer_approx.py
+@@ -0,0 +1,135 @@
++"""The opt-in fold path must match ITS OWN spec exactly.
++
++The fold is a documented lossy approximation of the C4 indexer scoring — its
++spec is the LINEAR operator (no per-head ReLU). This test pins the
++implementation to that spec against an fp64 reference, and pins the
++non-shared-page-table fallback bitwise to the exact fused path. It does NOT
++test closeness to the real operator: the divergence is the documented cost
++(see the implementation's docstring and the #33271 discussion).
++"""
++
++from __future__ import annotations
++
++import unittest
++
++import torch
++
++from sglang.kernels.ops.attention.dsv4.fused_paged_indexer import (
++    fused_paged_mqa_logits,
++)
++from sglang.srt.layers.attention.dsv4.indexer import fold_paged_mqa_logits_approx
++from sglang.test.ci.ci_register import register_cuda_ci
++from sglang.test.test_utils import CustomTestCase
++
++register_cuda_ci(est_time=30, stage="base-b", runner_config="1-gpu-large")
++
++_HAS_CUDA = torch.cuda.is_available()
++
++
++def _case(batch, pool_pages, max_pages, max_seq_len, seed, shared):
++    g = torch.Generator(device="cuda").manual_seed(seed)
++    vals = (torch.randn(pool_pages, 64, 128, generator=g, device="cuda") * 0.3).to(
++        torch.float8_e4m3fn
++    )
++    scales = torch.rand(pool_pages, 64, generator=g, device="cuda") * 0.5 + 0.75
++    page = torch.cat(
++        [
++            vals.view(torch.uint8).reshape(pool_pages, 8192),
++            scales.view(torch.uint8).reshape(pool_pages, 256),
++        ],
++        dim=1,
++    )
++    kvcache = page.reshape(pool_pages, 64, 1, 132).contiguous()
++    q = (torch.randn(batch, 1, 64, 128, generator=g, device="cuda") * 0.3).to(
++        torch.float8_e4m3fn
++    )
++    weight = torch.randn(batch, 64, generator=g, device="cuda")
++    if shared:
++        row = torch.randperm(pool_pages, device="cuda")[:max_pages].to(torch.int32)
++        page_table = row[None, :].expand(batch, max_pages).contiguous()
++    else:
++        page_table = torch.randint(
++            0,
++            pool_pages,
++            (batch, max_pages),
++            generator=g,
++            device="cuda",
++            dtype=torch.int32,
++        )
++    base = max(1, max_pages * 64 - batch)
++    seq_lens = (
++        (base + torch.arange(batch, device="cuda", dtype=torch.int32) + 1)
++        .clamp(max=max_pages * 64)
++        .reshape(batch, 1)
++    )
++    return q, kvcache, weight, seq_lens, page_table, max_seq_len
++
++
++def _linear_op_fp64(q, kvcache, weight, page_table, max_seq_len):
++    pool = kvcache.shape[0]
++    flat = kvcache.reshape(pool, 8448)
++    vals = flat[:, :8192].contiguous().view(torch.float8_e4m3fn).reshape(pool, 64, 128)
++    scales = flat[:, 8192:].contiguous().view(torch.float32).reshape(pool, 64)
++    pages = page_table[0].clamp(min=0).long()
++    kv = vals[pages].to(torch.float64).reshape(-1, 128)
++    sc = scales[pages].reshape(-1).double()
++    n = min(kv.shape[0], max_seq_len)
++    q_eff = (weight.double().unsqueeze(-1) * q[:, 0].double()).sum(dim=1)
++    return (q_eff @ kv[:n].t()) * sc[:n].unsqueeze(0)
++
++
++@unittest.skipUnless(_HAS_CUDA, "CUDA required")
++class TestFoldPagedIndexerApprox(CustomTestCase):
++    def test_matches_linear_operator_spec(self):
++        q, kv, w, sl, pt, msl = _case(256, 256, 32, 2048, 0, shared=True)
++        got = fold_paged_mqa_logits_approx(
++            q, kv, w, sl, pt, None, msl, clean_logits=False
++        )
++        ref = _linear_op_fp64(q, kv, w, pt, msl)
++        valid = (torch.arange(msl, device="cuda")[None, :] < sl.reshape(-1)[:, None])[
++            :, : ref.shape[1]
++        ]
++        err = (got[:, : ref.shape[1]].double() - ref).abs()[valid].max().item()
++        scale = ref.abs().max().item()
++        self.assertLess(err, 1e-4 * max(scale, 1.0))
++
++    def test_invalid_region_is_neg_inf(self):
++        q, kv, w, sl, pt, msl = _case(64, 128, 16, 1024, 1, shared=True)
++        got = fold_paged_mqa_logits_approx(
++            q, kv, w, sl, pt, None, msl, clean_logits=False
++        )
++        invalid = torch.arange(msl, device="cuda")[None, :] >= sl.reshape(-1)[:, None]
++        self.assertTrue(torch.isneginf(got[invalid]).all())
++
++    def test_non_shared_rows_fall_back_to_exact_bitwise(self):
++        q, kv, w, sl, pt, msl = _case(64, 128, 16, 1024, 2, shared=False)
++        got = fold_paged_mqa_logits_approx(
++            q, kv, w, sl, pt, None, msl, clean_logits=False
++        )
++        exact = fused_paged_mqa_logits(q, kv, w, sl, pt, None, msl, clean_logits=False)
++        self.assertTrue(torch.equal(got, exact))
++
++    def test_peak_memory_stays_near_output_size(self):
++        # The folded GEMM walks the sequence axis in blocks of
++        # ~256 MB / (B*4) columns; computed whole it materialises two [B, n]
++        # fp32 transients on top of the output (measured +1.66 GB at 128K,
++        # B=8192), which is how the flag once took a needle run down. The
++        # shape here makes n exceed one block (B=4096 -> 16384-column steps,
++        # n=18432), so the chunked walk is actually exercised. Budget: output
++        # + one ~256 MB block + decoded KV + slack; the whole-tensor form
++        # needs output + 2n*B*4 (= +604 MB here) and must trip this.
++        q, kv, w, sl, pt, msl = _case(4096, 320, 288, 18432, 3, shared=True)
++        torch.cuda.synchronize()
++        torch.cuda.empty_cache()
++        torch.cuda.reset_peak_memory_stats()
++        base = torch.cuda.memory_allocated()
++        out = fold_paged_mqa_logits_approx(
++            q, kv, w, sl, pt, None, msl, clean_logits=False
++        )
++        peak_over_base = torch.cuda.max_memory_allocated() - base
++        out_bytes = out.numel() * out.element_size()
++        self.assertLess(peak_over_base, out_bytes + (320 << 20))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/test/registered/kernels/ops/attention/test_fused_paged_indexer.py b/test/registered/kernels/ops/attention/test_fused_paged_indexer.py
+new file mode 100644
+index 000000000000..81b3d249fd05
+--- /dev/null
++++ b/test/registered/kernels/ops/attention/test_fused_paged_indexer.py
+@@ -0,0 +1,173 @@
++"""Fused paged FP8 indexer scoring vs the torch reference and an fp64 oracle.
++
++Two design points, both consequences of how a defective verification slipped
++through on this same operator once before (#33271 discussion):
++
++- The reference the kernel is compared against is the in-tree torch path
++  (``fp8_paged_mqa_logits_torch_sm120``), not a re-derivation of it, and both
++  are additionally compared against an fp64 oracle transcribed line-by-line
++  from that torch path. The kernel is required to track the oracle's top-k at
++  least as well as the torch path does — comparing against the torch path
++  alone caps the criterion at the reference's own bf16 rounding noise.
++- A deliberately broken implementation (per-head ReLU dropped, which is the
++  linear operator a head-dimension fold computes) must FAIL the same
++  criterion. A gate that cannot catch that is not a gate.
++
++Cache layout (page-level segments, from ``indexer.py``): each 8448-byte page
++is [8192 B: 64 tokens x 128 FP8 values][256 B: 64 fp32 scales].
++"""
++
++from __future__ import annotations
++
++import unittest
++
++import torch
++import torch.nn.functional as F
++
++from sglang.kernels.ops.attention.dsv4.fused_paged_indexer import (
++    fused_paged_mqa_logits,
++)
++from sglang.srt.layers.attention.dsv4.indexer import (
++    fp8_paged_mqa_logits_torch_sm120,
++)
++from sglang.test.ci.ci_register import register_cuda_ci
++from sglang.test.test_utils import CustomTestCase
++
++register_cuda_ci(est_time=60, stage="base-b", runner_config="1-gpu-large")
++
++_HAS_CUDA = torch.cuda.is_available()
++
++
++def _synth_case(batch, pool_pages, max_pages, max_seq_len, seed):
++    """Paged data with the real layout; FP8 encoded from randn so no NaN
++    bit patterns occur (the bit decoder maps 0x7F/0xFF to +-480 by design).
++    The page table must cover max_seq_len — the torch path assumes it."""
++    assert max_pages * 64 >= max_seq_len
++    g = torch.Generator(device="cuda").manual_seed(seed)
++    vals = (torch.randn(pool_pages, 64, 128, generator=g, device="cuda") * 0.3).to(
++        torch.float8_e4m3fn
++    )
++    scales = torch.rand(pool_pages, 64, generator=g, device="cuda") * 0.5 + 0.75
++    page = torch.cat(
++        [
++            vals.view(torch.uint8).reshape(pool_pages, 8192),
++            scales.view(torch.uint8).reshape(pool_pages, 256),
++        ],
++        dim=1,
++    )
++    kvcache = page.reshape(pool_pages, 64, 1, 132).contiguous()
++    q = (torch.randn(batch, 1, 64, 128, generator=g, device="cuda") * 0.3).to(
++        torch.float8_e4m3fn
++    )
++    weight = torch.randn(batch, 64, generator=g, device="cuda")
++    page_table = torch.randint(
++        0,
++        pool_pages,
++        (batch, max_pages),
++        generator=g,
++        device="cuda",
++        dtype=torch.int32,
++    )
++    base = max(1, max_pages * 64 - batch)
++    seq_lens = (
++        (base + torch.arange(batch, device="cuda", dtype=torch.int32) + 1)
++        .clamp(max=max_pages * 64)
++        .reshape(batch, 1)  # the live caller passes [B, 1]
++    )
++    return q, kvcache, weight, seq_lens, page_table, max_seq_len
++
++
++def _oracle_fp64(q, kvcache, weight, page_table, max_seq_len):
++    """The torch path's arithmetic, transcribed, in fp64."""
++    batch = q.shape[0]
++    pool = kvcache.shape[0]
++    flat = kvcache.reshape(pool, 8448)
++    vals = flat[:, :8192].contiguous().view(torch.float8_e4m3fn).reshape(pool, 64, 128)
++    scales = flat[:, 8192:].contiguous().view(torch.float32).reshape(pool, 64)
++    pages = page_table.clamp(min=0).long()
++    n = pages.shape[1] * 64
++    kv64 = vals[pages].to(torch.float64).reshape(batch, n, 128)
++    sc = scales[pages].reshape(batch, n).double()
++    q64 = q[:, 0].to(torch.float64)
++    s = F.relu(torch.bmm(kv64, q64.transpose(1, 2))) * weight.double().unsqueeze(1)
++    out = (s.sum(dim=2) * sc)[:, : min(n, max_seq_len)]
++    if out.shape[1] < max_seq_len:
++        out = F.pad(out, (0, max_seq_len - out.shape[1]), value=float("-inf"))
++    return out
++
++
++def _no_relu_bf16(q, kvcache, weight, page_table, max_seq_len):
++    """The linear operator a head-dimension fold computes — must be caught."""
++    batch = q.shape[0]
++    pool = kvcache.shape[0]
++    flat = kvcache.reshape(pool, 8448)
++    vals = flat[:, :8192].contiguous().view(torch.float8_e4m3fn).reshape(pool, 64, 128)
++    scales = flat[:, 8192:].contiguous().view(torch.float32).reshape(pool, 64)
++    pages = page_table.clamp(min=0).long()
++    n = pages.shape[1] * 64
++    kvb = vals[pages].to(torch.bfloat16).reshape(batch, n, 128)
++    sc = scales[pages].reshape(batch, n)
++    qb = q[:, 0].to(torch.bfloat16)
++    s = torch.bmm(kvb, qb.transpose(1, 2)) * weight.unsqueeze(1)
++    out = (s.sum(dim=2) * sc)[:, : min(n, max_seq_len)].float()
++    if out.shape[1] < max_seq_len:
++        out = F.pad(out, (0, max_seq_len - out.shape[1]), value=float("-inf"))
++    return out
++
++
++def _topk_overlap(a, b, seq_lens, max_seq_len, k=512):
++    overlaps = []
++    lens = seq_lens.reshape(-1).long()
++    for row in range(a.shape[0]):
++        n = min(int(lens[row]), max_seq_len)
++        kk = min(k, n)
++        if kk < 16:
++            continue
++        ia = torch.topk(a[row, :n], kk).indices
++        ib = torch.topk(b[row, :n], kk).indices
++        overlaps.append(len(set(ia.tolist()) & set(ib.tolist())) / kk)
++    return min(overlaps), sum(overlaps) / len(overlaps)
++
++
++@unittest.skipUnless(_HAS_CUDA, "CUDA required")
++class TestFusedPagedIndexer(CustomTestCase):
++    CASES = [(64, 128, 16, 1024, 0), (256, 512, 64, 4096, 1), (37, 200, 33, 2050, 2)]
++
++    def _run(self, case):
++        q, kv, w, sl, pt, msl = _synth_case(*case)
++        ref = fp8_paged_mqa_logits_torch_sm120(
++            q, kv, w, sl, pt, None, msl, clean_logits=False
++        ).float()
++        got = fused_paged_mqa_logits(q, kv, w, sl, pt, None, msl, clean_logits=False)
++        return q, kv, w, sl, pt, msl, ref, got
++
++    def test_invalid_region_matches_torch_bitwise(self):
++        for case in self.CASES:
++            q, kv, w, sl, pt, msl, ref, got = self._run(case)
++            valid = torch.arange(msl, device="cuda")[None, :] < sl.reshape(-1)[:, None]
++            self.assertTrue(torch.equal(ref[~valid], got[~valid]))
++
++    def test_tracks_fp64_oracle_at_least_as_well_as_torch(self):
++        for case in self.CASES:
++            q, kv, w, sl, pt, msl, ref, got = self._run(case)
++            oracle = _oracle_fp64(q, kv, w, pt, msl)
++            valid = torch.arange(msl, device="cuda")[None, :] < sl.reshape(-1)[:, None]
++            err_ref = (ref.double() - oracle).abs()[valid].max().item()
++            err_got = (got.double() - oracle).abs()[valid].max().item()
++            # fp32 accumulation with no bf16 materialisation: the fused kernel
++            # should sit orders of magnitude closer to the operator than the
++            # torch path it replaces (measured ~1e4x; require 1e2x headroom).
++            self.assertLess(err_got * 100, err_ref)
++            k_min, _ = _topk_overlap(got, oracle.float(), sl, msl)
++            r_min, _ = _topk_overlap(ref, oracle.float(), sl, msl)
++            self.assertGreaterEqual(k_min, r_min)
++
++    def test_missing_relu_is_caught_by_the_same_criterion(self):
++        q, kv, w, sl, pt, msl, ref, _ = self._run(self.CASES[1])
++        broken = _no_relu_bf16(q, kv, w, pt, msl)
++        _, mean_overlap = _topk_overlap(ref, broken, sl, msl)
++        self.assertLess(mean_overlap, 0.95)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/test/registered/unit/layers/test_nonpaged_indexer_arch_guard.py b/test/registered/unit/layers/test_nonpaged_indexer_arch_guard.py
+new file mode 100644
+index 000000000000..31afd60e1de9
+--- /dev/null
++++ b/test/registered/unit/layers/test_nonpaged_indexer_arch_guard.py
+@@ -0,0 +1,35 @@
++"""Pin the architecture guard on the non-paged DSV4 indexer path.
++
++deep_gemm's indexer kernels assert ``arch_major in {9, 10}`` inside the
++kernel, so reaching them on any other architecture kills the scheduler
++rather than raising something a fallback could catch. The guard has to
++name the architectures that HAVE the kernel and reject everything else;
++this test pins the enumeration and the module-level predicate so a
++refactor cannot silently flip the polarity or widen the list.
++"""
++
++import unittest
++
++import torch
++
++from sglang.srt.layers.attention.dsv4 import indexer as indexer_mod
++from sglang.test.ci.ci_register import register_cuda_ci
++from sglang.test.test_utils import CustomTestCase
++
++register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
++
++
++class TestNonPagedIndexerArchGuard(CustomTestCase):
++    def test_capability_list_names_only_kernel_bearing_arches(self):
++        self.assertEqual(indexer_mod._DEEP_GEMM_INDEXER_CAPABILITIES, (9, 10))
++
++    def test_predicate_matches_current_device(self):
++        if torch.cuda.is_available():
++            expect = torch.cuda.get_device_capability()[0] in (9, 10)
++        else:
++            expect = False
++        self.assertEqual(indexer_mod._has_deep_gemm_indexer, expect)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/test/registered/unit/models/test_dspark_weight_name_remap.py b/test/registered/unit/models/test_dspark_weight_name_remap.py
+new file mode 100644
+index 000000000000..873cef142894
+--- /dev/null
++++ b/test/registered/unit/models/test_dspark_weight_name_remap.py
+@@ -0,0 +1,40 @@
++"""Hermetic unit test for the DSpark draft checkpoint-name remapping.
++
++The ``.scale`` rename must be anchored at the suffix: packed checkpoints
++(gptq / awq / auto_round) store scales as ``.scales``, and the previous
++substring replace turned that into ``.weight_scale_invs`` — matching no
++parameter, dropped with only a warning, leaving the draft with
++uninitialised weights and a speculative accept rate silently pinned to
++zero. Pure Python, no GPU, no weights.
++"""
++
++import unittest
++
++from sglang.srt.models.deepseek_v4_dspark import DeepseekV4ForCausalLMDSpark
++from sglang.test.ci.ci_register import register_cuda_ci
++from sglang.test.test_utils import CustomTestCase
++
++register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
++
++_remap = DeepseekV4ForCausalLMDSpark._remap_mtp_rest
++
++
++class TestDSparkWeightNameRemap(CustomTestCase):
++    def test_packed_scales_suffix_is_preserved(self):
++        self.assertEqual(_remap("attn.wo_b.scales"), "self_attn.wo_b.scales")
++        self.assertEqual(_remap("ffn.w1.scales"), "mlp.gate_proj.scales")
++
++    def test_fp8_scale_suffix_still_renamed(self):
++        self.assertEqual(_remap("attn.wo_b.scale"), "self_attn.wo_b.weight_scale_inv")
++
++    def test_other_packed_tensors_untouched(self):
++        self.assertEqual(_remap("ffn.w2.qweight"), "mlp.down_proj.qweight")
++        self.assertEqual(_remap("ffn.w3.qzeros"), "mlp.up_proj.qzeros")
++
++    def test_existing_renames_intact(self):
++        self.assertEqual(_remap("attn_norm.weight"), "input_layernorm.weight")
++        self.assertEqual(_remap("ffn.gate.bias"), "mlp.gate.e_score_correction_bias")
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/test/registered/unit/spec/test_dspark_dequant_probe.py b/test/registered/unit/spec/test_dspark_dequant_probe.py
+new file mode 100644
+index 000000000000..6f3ce3f106eb
+--- /dev/null
++++ b/test/registered/unit/spec/test_dspark_dequant_probe.py
+@@ -0,0 +1,71 @@
++"""Hermetic tests for the DSPARK stacked-projection support probes.
++
++The probes decide whether the fused KV-projection stacking can read a
++draft linear's weight; their contract is to *answer*, never to raise —
++unsupported schemes must route to the per-linear torch fallback. A
++W4A16 checkpoint exposed the gap: packed quant methods store ``qweight``
++and have no ``weight`` attribute, so the probe's own attribute access
++raised and killed the scheduler on the first speculative prefill. Pure
++CPU, no weights, no GPU.
++"""
++
++import unittest
++
++import torch
++
++from sglang.kernels.ops.speculative.dspark.dspark_draft_model import (
++    _dequant_supported,
++    _fused_commit_kv_proj_supported,
++)
++from sglang.test.ci.ci_register import register_cuda_ci
++from sglang.test.test_utils import CustomTestCase
++
++register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
++
++
++class _FakeLinear(torch.nn.Module):
++    """Bare module: attributes exist only if handed in — like a quantized
++    ReplicatedLinear, missing ``weight`` raises AttributeError on access."""
++
++    def __init__(self, **attrs):
++        super().__init__()
++        self.quant_method = object()  # no block_quant attribute
++        for k, v in attrs.items():
++            setattr(self, k, v)
++
++
++class TestDequantProbe(CustomTestCase):
++    def test_packed_qweight_only_answers_false(self):
++        m = _FakeLinear(qweight=torch.zeros(8, 8, dtype=torch.int32))
++        self.assertFalse(_dequant_supported(m))
++
++    def test_plain_bf16_weight_answers_true(self):
++        m = _FakeLinear(weight=torch.zeros(8, 8, dtype=torch.bfloat16))
++        self.assertTrue(_dequant_supported(m))
++
++    def test_fp8_with_matching_scale_answers_true(self):
++        m = _FakeLinear(
++            weight=torch.zeros(256, 256, dtype=torch.float8_e4m3fn),
++            weight_scale_inv=torch.ones(2, 2),
++        )
++        self.assertTrue(_dequant_supported(m))
++
++    def test_fp8_missing_scale_answers_false(self):
++        m = _FakeLinear(weight=torch.zeros(256, 256, dtype=torch.float8_e4m3fn))
++        self.assertFalse(_dequant_supported(m))
++
++    def test_fp8_wrong_scale_shape_answers_false(self):
++        m = _FakeLinear(
++            weight=torch.zeros(256, 256, dtype=torch.float8_e4m3fn),
++            weight_scale_inv=torch.ones(3, 3),
++        )
++        self.assertFalse(_dequant_supported(m))
++
++    def test_fused_probe_routes_packed_to_fallback_without_raising(self):
++        wkv = [_FakeLinear(qweight=torch.zeros(8, 8, dtype=torch.int32))
++               for _ in range(3)]
++        self.assertFalse(_fused_commit_kv_proj_supported(wkv_linears=wkv))
++
++
++if __name__ == "__main__":
++    unittest.main()
