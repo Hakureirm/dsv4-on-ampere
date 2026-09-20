@@ -1,3 +1,5 @@
+
+
 # DeepSeek-V4-Flash on Ampere (A100 / A800, SM80)
 
 Serving DeepSeek-V4-Flash on 8×A800 with SGLang — **the stock checkpoint, no
@@ -98,7 +100,8 @@ block silently zeroes.
 
 [`bench/`](bench) has the two harnesses used above — GSM8K over the full 1319-question
 set with machine grading, and the needle grid. Both talk to the server's HTTP API and
-need no framework. [**docs/measurements.md**](docs/measurements.md) records what was run,
+need no framework. The GSM8K harness also expects a local JSONL test set with `question`
+and `answer` fields (default `gsm8k_test.jsonl`). [**docs/measurements.md**](docs/measurements.md) records what was run,
 on what, and what came out — including the configurations that are deliberately *not*
 being claimed.
 
